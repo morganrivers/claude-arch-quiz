@@ -84,7 +84,7 @@ print("session ok")
 # plan + validate
 plan = aq.Plan(aq.quiz_kinds(0), [], cmap[:3], 1, "convo " * 400, "Overview.", cmap[2:4], {c["id"]: c["name"] for c in cmap}, 2)
 def Q(focus, mc, **kw):
-    q = {"question": "Context. Q?", "answer": "A.", "focus": focus, **kw}
+    q = {"question": "Context. Q?", "rephrase": "Put another way, what?", "terms": [], "answer": "A.", "focus": focus, **kw}
     if mc: q.update(choices=["a", "b", "c", "d"], correct="B")
     return q
 ok = {"questions": [Q("core", True, concept="c0"), Q("session", True), Q("core", False, concept="c1"), Q("core", False, concept="c2")]}
@@ -96,6 +96,7 @@ def fails(spec, plan, why):
     except SystemExit as e: assert why in str(e), (why, str(e))
 fails({"questions": [Q("core", True, concept="c0"), Q("recent", True), Q("core", False, concept="c1"), Q("session", False)]}, plan, "focus")
 fails({"questions": [Q("core", True, concept="c0"), Q("session", True), Q("core", False, concept="c1"), Q("core", False, concept="c9")]}, plan, "must test")
+fails({"questions": [Q("core", True, concept="c0"), Q("session", True), Q("core", False, concept="c1", answer="Links. Not skipped."), Q("core", False, concept="c2")]}, plan, "asks for 1 thing")
 fails({"questions": [Q("core", True, concept="c0"), Q("session", True, concept="c3"), Q("core", False, concept="c1"), Q("core", False, concept="c2")]}, plan, "core\" questions only")
 rplan = aq.Plan(aq.quiz_kinds(2), [{"id": f"q/{i}", "concept": c, "question": "Old?", "correct": "x", "explanation": "e", "user_answer": "y", "choices": None} for i, c in ((1, "c7"), (2, None))], cmap[:2], 1, "", "O.", [], {}, 7)
 assert rplan.work_foci == {"recent"} and len(rplan.kinds) == 5
@@ -163,6 +164,43 @@ assert style({**plain, "question": "Search and chat both need reports and how th
 assert "option B has 11 words" in style({**plain, "choices": ["a", " ".join(["w"] * 11), "c", "d"]})
 assert "answer has 31 words" in style({**plain, "answer": " ".join(["w"] * 31)})
 print("style ok")
+
+# second wording and term meanings
+def wording(q):
+    try: aq.check_wording([q]); return ""
+    except SystemExit as e: return str(e)
+clear = {"question": "Each API route checks the session itself. What does a signed-out visitor get from `proxy.ts`?",
+         "rephrase": "Someone not logged in opens a data address. What comes back?", "choices": ["a", "b", "c", "d"],
+         "terms": [{"term": "API route", "meaning": "A web address that gives data to code, not a page for a person."},
+                   {"term": "session", "meaning": "The record that says who is signed in."},
+                   {"term": "proxy.ts", "meaning": "The file that sends signed-out page visits to the login page."}]}
+assert wording(clear) == "", wording(clear)
+assert "needs \"rephrase\"" in wording({**clear, "rephrase": ""})
+assert "repeats the question" in wording({**clear, "rephrase": "What does a signed-out visitor get from `proxy.ts`?"})
+assert "at most 2 sentences" in wording({**clear, "rephrase": "One. Two. Three?"})
+assert "at most 2 sentences" in wording({**clear, "rephrase": "No question here."})
+assert "26 words" in wording({**clear, "rephrase": " ".join(["w"] * 25) + " w?"})
+assert "second ask" in wording({**clear, "rephrase": "What comes back, and why?"})
+assert "needs a term with a meaning for: API" in wording({**clear, "terms": clear["terms"][1:]})
+assert "needs a term with a meaning for: proxy.ts" in wording({**clear, "terms": clear["terms"][:2]})
+assert "not in the question" in wording({**clear, "terms": clear["terms"] + [{"term": "cookie", "meaning": "A small saved file."}]})
+assert "without backticks" in wording({**clear, "terms": clear["terms"] + [{"term": "`proxy.ts`", "meaning": "A file."}]})
+assert "must be 1 sentence" in wording({**clear, "terms": clear["terms"][:2] + [{"term": "proxy.ts", "meaning": "A file. It redirects."}]})
+assert "needs \"terms\"" in wording({k: v for k, v in clear.items() if k != "terms"})
+assert wording({**clear, "choices": ["The APIs", "b", "c", "d"]}) == ""  # a plural acronym needs the singular term
+print("wording ok")
+
+# page: second wording and tooltips
+row = qp.mc_row(1, {**clear, "correct": "A", "answer": "Each API route checks it."}, {}, {}, {})
+assert "In other words: Someone not logged in" in row
+assert row.count('class="aq-term"') == 4, row  # question 3 (API route, session, proxy.ts in code), answer 1
+assert '<code><span class="aq-term" tabindex="0" data-tip="The file that sends' in row
+assert 'data-tip="A web address that gives data to code, not a page for a person."' in row
+old_key = qp.mc_row(1, {"question": "Context. Q?", "choices": list("abcd"), "correct": "A", "answer": "A."}, {}, {}, {})
+assert "In other words" not in old_key and "aq-term" not in old_key  # keys from before the change still build
+assert qp.rich("a <b> & session", [{"term": "session", "meaning": 'says "who" & <when>'}]).endswith(
+    '<span class="aq-term" tabindex="0" data-tip="says &quot;who&quot; &amp; &lt;when&gt;">session</span>')
+print("page ok")
 
 # ask_checked: 2 fixes, then the error goes up
 outs = iter([{"n": 1}, {"n": 2}, {"n": 3}])

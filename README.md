@@ -31,12 +31,16 @@ You can open each quiz in its own Claude session, to chat about the result.
    ```json
    {
      "panel_command": ["your-terminal-launcher", "{name}", "{project}", "--"],
-     "close_panels_command": ["your-panel-closer", "{prefix}"]
+     "close_panels_command": ["your-panel-closer", "{prefix}"],
+     "meeting_events_command": ["your-calendar-reader"]
    }
    ```
    `panel_command` must open a new terminal that runs interactive `claude` in `{project}`; the quiz appends the
    arguments for `claude`. `close_panels_command` closes the earlier quiz sessions, whose names start with `{prefix}`.
    Without `panel_command`, the quiz runs without a chat session.
+   `meeting_events_command` prints the calendar events running now as a JSON list of Google Calendar event objects.
+   While one has a video call (Google Meet, Webex, Zoom or Teams) that you have not declined, a due quiz waits for
+   the meeting to end. If the command fails, the quiz waits 10 minutes and the chat shows a warning.
 
 ## Use
 

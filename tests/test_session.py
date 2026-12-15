@@ -109,3 +109,53 @@ out = subprocess.run(hook, input=event, capture_output=True, text=True, env=env)
 assert out.returncode == 0, out
 assert "quizsess" in json.loads(aq.STATE.read_text())["sessions"]
 print("hook ok")
+
+# meetings: a due quiz waits while a calendar event with a video call runs
+from datetime import datetime as _dt, timezone as _tz
+now = time.time()
+def iso(t): return _dt.fromtimestamp(t, _tz.utc).isoformat()
+def ev(**kw): return {"summary": "Weekly", "start": {"dateTime": iso(now - 600)}, "end": {"dateTime": iso(now + 1800)}, **kw}
+assert abs(aq.video_meeting([ev(hangoutLink="https://meet.google.com/x")], now)["until"] - (now + 1800)) < 1
+assert aq.video_meeting([ev(hangoutLink="https://meet.google.com/x")], now)["title"] == "Weekly"
+assert aq.video_meeting([ev(location="https://acme.webex.com/meet/x")], now)
+assert aq.video_meeting([ev(description="Join: https://teams.microsoft.com/l/x")], now)
+assert aq.video_meeting([ev(conferenceData={"entryPoints": [{"entryPointType": "video"}]})], now)
+assert aq.video_meeting([ev()], now) is None  # a Busy block with no call
+assert aq.video_meeting([ev(hangoutLink="x", attendees=[{"self": True, "responseStatus": "declined"}])], now) is None
+assert aq.video_meeting([ev(hangoutLink="x", status="cancelled")], now) is None
+assert aq.video_meeting([{"summary": "Holiday", "start": {"date": "2026-12-15"}, "end": {"date": "2026-12-16"}, "hangoutLink": "x"}], now) is None
+assert aq.video_meeting([ev(hangoutLink="x", end={"dateTime": iso(now - 1)})], now) is None
+events_file = DATA / "events.json"
+def set_command(cmd):
+    aq.CONFIG.write_text(json.dumps({"meeting_events_command": cmd}))
+cat = [sys.executable, "-c", f"print(open({str(events_file)!r}).read())"]
+events_file.write_text(json.dumps([ev(hangoutLink="https://meet.google.com/x")]))
+set_command(cat)
+st = {}
+assert aq.in_meeting(st) and abs(st["meeting_until"] - (now + 1800)) < 1
+set_command(["false"])
+assert aq.in_meeting(st)  # kept until the meeting ends: the calendar is not asked again
+st = {}
+try: aq.in_meeting(st); raise AssertionError("a failed check must be loud")
+except aq.MeetingUnknown as e: assert "exited 1" in str(e)
+assert st["meeting_until"] > time.time() + aq.MEETING_RETRY_S - 5  # waits, then checks again
+set_command([sys.executable, "-c", "print('not json')"])
+try: aq.in_meeting({}); raise AssertionError("bad output must be loud")
+except aq.MeetingUnknown as e: assert "no JSON list" in str(e)
+events_file.write_text(json.dumps([ev()]))
+set_command(cat)
+assert not aq.in_meeting({})
+aq.CONFIG.unlink()
+assert not aq.in_meeting({})  # no command, no check
+# due_quiz: held in the meeting, fires after it
+aq.active_seconds = lambda since, until: 10 ** 6
+events_file.write_text(json.dumps([ev(hangoutLink="x")]))
+set_command(cat)
+with aq.locked_state() as state:
+    state["pending"].clear(); aq.restart_clock(state)
+    assert aq.due_quiz(state, {"cwd": str(ROOT), "transcript_path": None}, "s", str(ROOT)) is None
+    state["meeting_until"] = time.time() - 1
+    events_file.write_text("[]")
+    assert aq.due_quiz(state, {"cwd": str(ROOT), "transcript_path": None}, "s", str(ROOT))
+aq.CONFIG.unlink()
+print("meeting ok")

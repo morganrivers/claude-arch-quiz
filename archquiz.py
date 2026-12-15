@@ -52,7 +52,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
-from concepts import PLAIN_WORDS, code_names, sentences, split_sentences
+from concepts import CODE_SPAN, FILE_PATH, PLAIN_WORDS, code_names, sentences, split_sentences
 
 DATA = Path(os.environ.get("ARCH_QUIZ_DIR", Path.home() / ".local/share/arch-quiz"))
 STATE = DATA / "state.json"
@@ -83,9 +83,15 @@ FREE_GRADE_MAX = 10           # free text answers get a grade 0 to 10, stored as
 QUIZ_PANEL_PREFIX = "quiz-"  # names of quiz sessions
 SESSION_ENV = "ARCH_QUIZ_SESSION"  # set in quiz sessions (claude --settings env): their prompts never fire a quiz
 CONFIG = Path(os.environ.get("ARCH_QUIZ_CONFIG", Path.home() / ".config/arch-quiz/config.json"))
-CONFIG_KEYS = {"panel_command", "close_panels_command"}  # command templates: lists of strings with {placeholders}
+CONFIG_KEYS = {"panel_command", "close_panels_command", "meeting_events_command"}  # commands: lists of strings, {placeholders}
+# The user: no quiz during a meeting with a video call. meeting_events_command prints the calendar events running now
+# (Google Calendar API event objects, as a JSON list); a due quiz waits until the meeting ends.
+MEETING_TIMEOUT_S = 5       # the hook has 10 s in all, ActivityWatch takes up to AW_TIMEOUT_S
+MEETING_RETRY_S = 10 * 60   # after a failed calendar check, the quiz waits this long before the next check
+VIDEO_LINK = re.compile(r"meet\.google\.com|webex\.com|zoom\.us|teams\.microsoft\.com|teams\.live\.com", re.IGNORECASE)
 QUIZ_MARKER = "Architecture quiz"  # first words of quiz messages, so other hooks can recognise them
 MAX_ANSWER_SENTENCES = 2
+FREE_ANSWER_SENTENCES = 1  # a free text question asks 1 thing, so its model answer is that 1 thing
 MAX_MISCONCEPTION_SENTENCES = 5
 EVERY = f"after every {EVERY_MIN} minutes of active work"
 LATER = f"{LATER_MIN} minutes of active work"
@@ -137,6 +143,11 @@ CONTEXT_WORDS = 20          # the user: 1 sentence of context first
 QUESTION_WORDS = 15         # then ask 1 thing
 CHOICE_WORDS = 10
 ANSWER_WORDS = 30
+# The user could not read some questions at all ("point back to?"): each gets a second wording and a tooltip per term.
+REPHRASE_WORDS = 25         # the second wording: at most 2 sentences, ends with "?"
+TERM_WORDS = 6              # a term is a word or a short phrase
+MEANING_WORDS = 20          # its tooltip: 1 plain sentence
+ACRONYM = re.compile(r"\b([A-Z][A-Z0-9]*[A-Z][A-Z0-9]*)s?\b")  # API, PDF, UTF; not the single letters A to D
 SECOND_ASK = re.compile(r"\b(?:and|or|then)\s+(?:why|how|what|where|which|when|who)\b", re.IGNORECASE)
 MAX_CODE_NAMES = 1          # `code` spans or file paths in one question or option
 TICKET_OR_HASH = re.compile(r"\b[A-Z]{2,}-\d{2,}\b|(?<![\w/])#\d+\b|\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b")
@@ -376,8 +387,10 @@ def numbers(kinds: list[str], kind: str) -> str:
 
 
 QUESTION_SCHEMA = {"type": "object", "required": ["questions"], "properties": {"questions": {"type": "array", "items": {
-    "type": "object", "required": ["question", "answer", "focus"], "additionalProperties": False, "properties": {
-        "question": {"type": "string"}, "answer": {"type": "string"},
+    "type": "object", "required": ["question", "rephrase", "terms", "answer", "focus"], "additionalProperties": False, "properties": {
+        "question": {"type": "string"}, "rephrase": {"type": "string"}, "answer": {"type": "string"},
+        "terms": {"type": "array", "items": {"type": "object", "required": ["term", "meaning"], "additionalProperties": False,
+                  "properties": {"term": {"type": "string"}, "meaning": {"type": "string"}}}},
         "choices": {"type": "array", "items": {"type": "string"}, "minItems": 4, "maxItems": 4},
         "correct": {"enum": ["A", "B", "C", "D"]},
         "repeat_of": {"type": "string"}, "focus": {"enum": ["core", "session", "recent", "repeat"]},
@@ -414,6 +427,10 @@ PLAIN_STYLE = f"""Write for a developer who reads fast and must understand each 
    - Never ask for a name (of a function, file, table, command or setting). Ask what a part does, where data goes, what happens next, or why.
    - No ticket, PR or commit numbers, no code snippets, no config values.
    - The answer follows from understanding how the system works, not from tracing or remembering code.
+   - A question asks for 1 thing, and its answer is a few words or 1 sentence. If the model answer needs more facts than that, the question asks for too much: ask for 1 of them. Wrong: "When a chat goes to the human review tool, citations without a PDF link are skipped. What happens to the chat's other citations?" with the model answer "They still turn into normal links. Only the citation without a link is skipped, with reason no_url, and the export does not fail." The developer answered "they are kept", which is right, but the model answer wanted 3 facts. Right: "... What do the chat's other citations become?" with the model answer "Normal links."
+   - No vague verbs such as "point to", "compare with", "handle" or "deal with": say what happens, what the user sees or where you look.
+   - "rephrase": the same question asked a second way, for a reader who did not understand the first. Use other words, and make it concrete: a small example situation, and the kind of thing the answer is (a page, a link, a person, a place to look, what happens next). At most 2 sentences and {REPHRASE_WORDS} words; it ends with "?". Example for the question above: "You type a chat message and press send. What else goes to the model with your text?"
+   - "terms": each technical word or phrase in the question, the "rephrase" or the options that someone new to the project might not know, such as "API route", "session" or a file name. Every acronym (even API or SQL) and every code name or file path needs one. Spell each "term" exactly as in the text, without backticks, in at most {TERM_WORDS} words. Its "meaning" is 1 plain sentence of at most {MEANING_WORDS} words, for someone who has never seen the code. The page shows it when the mouse is over the term.
    - Wrong options are clearly wrong once you know the idea. How plausible they look follows the level: obviously wrong at the lowest levels. No trick wording, no "all of the above"."""
 
 
@@ -445,7 +462,7 @@ The quiz builds essential understanding: what the developer must know to work on
 {earlier_text}
 3. {level_text(plan.level)}
 4. {PLAIN_STYLE}
-5. Return the questions as structured output, in this order: the multiple choice questions with "choices" (4 options, no "A." prefix: the page adds the letters) and "correct" (A to D); then the free text questions, without "choices" or "correct". Each "answer" is at most {MAX_ANSWER_SENTENCES} short sentences: for multiple choice it says why the right option is right; for free text it is the model answer. "concept" goes on "core" questions only. Plain text only; `backticks` become code. The developer must be able to read and answer in under {minutes} minutes.{convo}"""
+5. Return the questions as structured output, in this order: the multiple choice questions with "choices" (4 options, no "A." prefix: the page adds the letters) and "correct" (A to D); then the free text questions, without "choices" or "correct". Each "answer" is at most {MAX_ANSWER_SENTENCES} short sentences: for multiple choice it says why the right option is right; for free text it is the model answer: the 1 thing the question asks, in a few words or {FREE_ANSWER_SENTENCES} sentence. "concept" goes on "core" questions only. Plain text only; `backticks` become code. The developer must be able to read and answer in under {minutes} minutes.{convo}"""
 
 
 def ask_claude(prompt: str, schema: dict, cwd: str, tools: list[str]) -> dict:
@@ -504,6 +521,11 @@ def write_questions(quiz_id: str, p: dict, plan: Plan) -> list[dict]:
     return key
 
 
+def also_asked(q: dict) -> str:
+    """The second wording, so the grader reads the question as the developer did; keys before it have none."""
+    return f"\n   Also asked as: {q['rephrase']}" if q.get("rephrase") else ""
+
+
 def grade_prompt(project: str, key: list[dict], given: list[str], free_answered: list[int]) -> str:
     assert FREE_GRADE_MAX == 10, "the grade bands below assume grades 0 to 10"
     rows = []
@@ -511,10 +533,10 @@ def grade_prompt(project: str, key: list[dict], given: list[str], free_answered:
         if "choices" in q:
             choices = " | ".join(f"{letter}. {c}" for letter, c in zip("ABCD", q["choices"]))
             verdict = "skipped" if not a else "right" if a == q["correct"] else "wrong"
-            rows.append(f"{n}. (multiple choice) {q['question']}\n   Choices: {choices}\n   Correct: {q['correct']}: "
+            rows.append(f"{n}. (multiple choice) {q['question']}{also_asked(q)}\n   Choices: {choices}\n   Correct: {q['correct']}: "
                         f"{q['answer']}\n   Developer chose: {a or '(blank)'} ({verdict})")
         else:
-            rows.append(f"{n}. (free text) {q['question']}\n   Model answer: {q['answer']}\n   Developer wrote: {a or '(blank)'}")
+            rows.append(f"{n}. (free text) {q['question']}{also_asked(q)}\n   Model answer: {q['answer']}\n   Developer wrote: {a or '(blank)'}")
     return f"""Grade an architecture quiz on project {project}. Only read the code if an answer needs checking; change nothing.
 {chr(10).join(rows)}
 1. Grade each free text question the developer answered (questions {", ".join(map(str, free_answered)) or "none"}) from 0 to {FREE_GRADE_MAX}. Grade only what the question asks: the model answer may hold more detail than the question asks for, and a missing extra detail costs nothing. Informal words, a short answer and hedging ("not sure", "I guess") cost nothing when the idea is right.
@@ -823,6 +845,9 @@ def hook() -> None:
             quiz_id = due_quiz(state, event, session, start_dir)
         except OSError as e:
             quiz_id, warning = None, f"{QUIZ_MARKER}: ActivityWatch ({AW_EVENTS}) cannot be reached, so no quiz can come: {e}"
+        except MeetingUnknown as e:
+            quiz_id, warning = None, (f"{QUIZ_MARKER}: the calendar check failed, so the due quiz waits "
+                                      f"{MEETING_RETRY_S // 60} minutes in case you are in a meeting: {e}")
         else:
             warning = None
     if warning:
@@ -848,6 +873,63 @@ def session_start(state: dict, session: str, cwd: str) -> str:
     return entry["dir"]
 
 
+class MeetingUnknown(Exception):
+    """The calendar check failed: the due quiz waits MEETING_RETRY_S, and the user is told."""
+
+
+def video_meeting(events: list[dict], now: float) -> dict | None:
+    """The first event running at `now` with a video call that the user has not declined; all day events have none."""
+    for e in events:
+        start, end = (e.get(k, {}).get("dateTime") for k in ("start", "end"))
+        if not (start and end) or e.get("status") == "cancelled":
+            continue
+        me = next((a for a in e.get("attendees", []) if a.get("self")), {})
+        video = (e.get("hangoutLink") or any(p.get("entryPointType") == "video" for p in e.get("conferenceData", {}).get("entryPoints", []))
+                 or VIDEO_LINK.search(f"{e.get('location', '')} {e.get('description', '')}"))
+        until = datetime.fromisoformat(end).timestamp()
+        if video and me.get("responseStatus") != "declined" and datetime.fromisoformat(start).timestamp() <= now < until:
+            return {"title": e.get("summary") or "(no title)", "until": until}
+    return None
+
+
+def calendar_events(command: list[str]) -> list[dict]:
+    """The events meeting_events_command prints; any failure is a MeetingUnknown."""
+    try:
+        out = subprocess.run(command, capture_output=True, text=True, timeout=MEETING_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise MeetingUnknown(f"meeting_events_command did not finish: {e}") from e
+    if out.returncode != 0:
+        raise MeetingUnknown(f"meeting_events_command exited {out.returncode}: {out.stderr.strip()[-300:]}")
+    try:
+        events = json.loads(out.stdout)
+    except json.JSONDecodeError as e:
+        raise MeetingUnknown(f"meeting_events_command printed no JSON list: {out.stdout[:200]!r}") from e
+    if not isinstance(events, list):
+        raise MeetingUnknown(f"meeting_events_command printed {type(events).__name__}, not a JSON list")
+    return events
+
+
+def in_meeting(state: dict) -> bool:
+    """True while a video meeting runs; the answer is kept in the state until the meeting ends, so the hook asks the
+    calendar at most once per meeting. Without meeting_events_command there is no check."""
+    now = time.time()
+    if state.get("meeting_until", 0) > now:
+        return True
+    command = config().get("meeting_events_command")
+    if not command:
+        return False
+    try:
+        meeting = video_meeting(calendar_events(command), now)
+    except MeetingUnknown:
+        state["meeting_until"] = now + MEETING_RETRY_S
+        raise
+    if meeting is None:
+        return False
+    state["meeting_until"] = meeting["until"]
+    log(f"due quiz waits for the meeting {meeting['title']!r} until {clock(meeting['until'])}")
+    return True
+
+
 def due_quiz(state: dict, event: dict, session: str, start_dir: str) -> str | None:
     """Opens a quiz when the active time since the last one reaches the gap."""
     if state["pending"]:
@@ -856,8 +938,8 @@ def due_quiz(state: dict, event: dict, session: str, start_dir: str) -> str | No
     if project is None:
         return None  # stays due: the next prompt from a session inside a git repo gets the quiz
     active_min = active_seconds(state["work_since"], time.time()) / 60
-    if active_min < state["gap_min"]:
-        return None
+    if active_min < state["gap_min"] or in_meeting(state):
+        return None  # in a meeting it stays due: the first prompt after the meeting gets the quiz
     quiz_id = open_quiz(state, session, project, start_dir, event.get("transcript_path"))
     restart_clock(state)  # closing the quiz restarts it again, so quiz time does not count
     log(f"{quiz_id}: started in {project} after {active_min:.0f} active minutes")
@@ -942,7 +1024,76 @@ def question_shape_errors(n: int, text: str) -> list[str]:
     return errors
 
 
+def rephrase_errors(n: int, q: dict) -> list[str]:
+    """The second wording: short, a question, and not the first wording again."""
+    text = q.get("rephrase")
+    if not isinstance(text, str) or not text.strip():
+        return [f'question {n} needs "rephrase": the question asked a second way']
+    errors = style_errors(f"question {n} rephrase", text, REPHRASE_WORDS)
+    parts = split_sentences(text)
+    if len(parts) > 2 or not parts[-1].endswith("?") or any(part.endswith("?") for part in parts[:-1]):
+        errors.append(f"question {n} rephrase must be at most 2 sentences that end with 1 question")
+    second = SECOND_ASK.search(parts[-1])
+    if second:
+        errors.append(f"question {n} rephrase adds a second ask ({second.group()})")
+    if text.strip().lower() in q["question"].lower():
+        errors.append(f"question {n} rephrase repeats the question: use other words")
+    return errors
+
+
+def term_errors(n: int, q: dict) -> list[str]:
+    """Each term is in the text and has a short meaning; each acronym and code name has a term."""
+    terms = q.get("terms")
+    if not isinstance(terms, list):
+        return [f'question {n} needs "terms" (a list, empty if no word needs a meaning)']
+    shown = " ".join([q["question"], q.get("rephrase") or "", *(q.get("choices") or [])])
+    plain = shown.replace("`", "").lower()
+    errors = []
+    for t in terms:
+        term, meaning = t.get("term") or "", t.get("meaning") or ""
+        if "`" in term or not term.strip():
+            errors.append(f'question {n} term "{term}" must be plain text, without backticks')
+        elif words(term) > TERM_WORDS:
+            errors.append(f'question {n} term "{term}" has {words(term)} words; at most {TERM_WORDS}')
+        elif not re.search(rf"(?<!\w){re.escape(term.lower())}(?!\w)", plain):
+            errors.append(f'question {n} term "{term}" is not in the question, rephrase or options')
+        if sentences(meaning) != 1:
+            errors.append(f'question {n} meaning of "{term}" must be 1 sentence')
+        errors += style_errors(f'question {n} meaning of "{term}"', meaning, MEANING_WORDS)
+    named = " ".join(t.get("term") or "" for t in terms)
+    code = [c.strip("`") for c in CODE_SPAN.findall(shown)] + FILE_PATH.findall(CODE_SPAN.sub("", shown))
+    missing = sorted({c for c in code if c.lower() not in named.lower()}
+                     | {a for a in ACRONYM.findall(shown) if not re.search(rf"\b{a}\b", named)})
+    if missing:
+        errors.append(f"question {n} needs a term with a meaning for: {', '.join(missing)}")
+    return errors
+
+
+def wording_errors(qs: list[dict]) -> list[str]:
+    """The second wording and the term meanings, so every question is clear to someone new."""
+    return [e for n, q in enumerate(qs, 1) for e in rephrase_errors(n, q) + term_errors(n, q)]
+
+
+def check_wording(qs: list[dict]) -> None:
+    errors = wording_errors(qs)
+    if errors:
+        sys.exit("page: not clear enough: " + "; ".join(errors))
+
+
+def one_thing_errors(qs: list[dict]) -> list[str]:
+    """A free text question asks for 1 thing, so its model answer is short."""
+    return [f"question {n} model answer has more than {FREE_ANSWER_SENTENCES} sentence: a question asks for 1 thing, "
+            "so ask for 1 of these facts" for n, q in enumerate(qs, 1)
+            if "choices" not in q and sentences(q["answer"]) > FREE_ANSWER_SENTENCES]
+
+
 def check_style(qs: list[dict]) -> None:
+    errors = style_problems(qs)
+    if errors:
+        sys.exit("page: too dense to read fast: " + "; ".join(errors))
+
+
+def style_problems(qs: list[dict]) -> list[str]:
     errors = []
     for n, q in enumerate(qs, 1):
         errors += style_errors(f"question {n}", q["question"], None)
@@ -950,8 +1101,7 @@ def check_style(qs: list[dict]) -> None:
         for letter, choice in zip("ABCD", q.get("choices") or []):
             errors += style_errors(f"question {n} option {letter}", choice, CHOICE_WORDS)
         errors += style_errors(f"question {n} answer", q["answer"], ANSWER_WORDS)
-    if errors:
-        sys.exit("page: too dense to read fast: " + "; ".join(errors))
+    return errors
 
 
 def check_answer(where: str, text) -> None:
@@ -982,7 +1132,10 @@ def validate_key(spec: dict, plan: Plan) -> list[dict]:
         elif "choices" in q or "correct" in q:
             sys.exit(f"page: question {n} is free text: no choices or correct")
     check_focus(qs, plan)
-    check_style(qs)
+    # all wording problems at once, so 1 fix can address them all
+    errors = style_problems(qs) + wording_errors(qs) + one_thing_errors(qs)
+    if errors:
+        sys.exit("page: not clear or short enough: " + "; ".join(errors))
     return qs
 
 

@@ -12,8 +12,8 @@ def fake(prompt, schema, cwd, tools):
         return cmap if len(calls) > 1 else {**cmap, "concepts": cmap["concepts"][:3]}  # first map fails the check
     core = [c for c in cmap["concepts"] if f'"{c["id"]}":' in prompt]
     focus = "session" if "<conversation>" in prompt else "recent"
-    qs = [{"question": f"Context {n}. Q{n}?", "answer": "A.", "focus": "core", "concept": c["id"]} for n, c in enumerate(core)]
-    qs += [{"question": "Context. S?", "answer": "A.", "focus": focus} for _ in range(4 - len(qs))]
+    qs = [{"question": f"Context {n}. Q{n}?", "rephrase": "Said again?", "terms": [], "answer": "A.", "focus": "core", "concept": c["id"]} for n, c in enumerate(core)]
+    qs += [{"question": "Context. S?", "rephrase": "Said again?", "terms": [], "answer": "A.", "focus": focus} for _ in range(4 - len(qs))]
     for q in qs[:2]: q.update(choices=list("abcd"), correct="A")
     return {"questions": qs}
 aq.ask_claude = fake

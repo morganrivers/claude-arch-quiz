@@ -11,6 +11,7 @@ import re
 
 LETTERS = "ABCD"
 CODE = re.compile(r"`([^`]+)`")
+TAG = re.compile(r"(<[^>]+>)")
 
 STYLE = """<style>
 .aq-fires { font-size: 1.15em; }
@@ -28,6 +29,12 @@ STYLE = """<style>
 .aq-never { width: 100%; margin-top: 0.5em; }
 .aq-rubric { font-size: 0.85em; }
 .aq-focus { font-size: 0.85em; }
+.aq-again { margin-top: -0.4em; }
+/* Term meanings show on mouse over, or on keyboard focus. */
+.aq-term { border-bottom: 1px dotted currentColor; cursor: help; position: relative; }
+.aq-term:hover::after, .aq-term:focus::after { content: attr(data-tip); position: absolute; left: 0; top: 1.5em; z-index: 10;
+  width: max-content; max-width: 24em; padding: 6px 9px; border-radius: 4px; background: #262626; color: #f0f0f0;
+  font-size: 0.9rem; font-weight: normal; line-height: 1.35; white-space: normal; box-shadow: 0 2px 8px rgba(0,0,0,0.4); }
 .aq-previews { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
 </style>"""
 
@@ -59,9 +66,26 @@ SCRIPT = """<script>
 </script>"""
 
 
-def rich(text: str) -> str:
-    """Escaped text with `code` spans."""
-    return CODE.sub(r"<code>\1</code>", html.escape(text))
+def rich(text: str, terms: list[dict] | None = None) -> str:
+    """Escaped text with `code` spans, and a mouse over meaning on each of `terms` (archquiz.term_errors)."""
+    markup = CODE.sub(r"<code>\1</code>", html.escape(text))
+    if not terms:
+        return markup
+    meaning = {html.escape(t["term"]).lower(): t["meaning"] for t in terms}
+    found = re.compile(r"(?<!\w)(" + "|".join(re.escape(k) for k in sorted(meaning, key=len, reverse=True)) + r")(?!\w)",
+                       re.IGNORECASE)
+    tip = lambda m: (f'<span class="aq-term" tabindex="0" data-tip="{html.escape(meaning[m.group().lower()])}">'
+                     f'{m.group()}</span>')
+    # one pass over the text between tags, so a meaning or a tag name is never matched
+    return "".join(part if TAG.fullmatch(part) else found.sub(tip, part) for part in TAG.split(markup))
+
+
+def asked(n: int, q: dict) -> str:
+    """The question, then its second wording; keys written before the second wording have none."""
+    terms = q.get("terms")
+    again = (f'<p class="hc-muted aq-again">In other words: {rich(q["rephrase"], terms)}</p>\n'
+             if q.get("rephrase") else "")
+    return f'<p><b>{n}.</b> {rich(q["question"], terms)}</p>\n{again}'
 
 
 def checked(on: bool) -> str:
@@ -102,17 +126,17 @@ def intro_block(intro: dict | None, project: str) -> str:
 
 def mc_row(n: int, q: dict, given: dict, rubric: dict, names: dict) -> str:
     choices = "\n".join(f'<label><input type="radio" name="q{n}" value="{letter}"{checked(given.get(f"q{n}") == letter)}>'
-                        f' {letter}. {rich(choice)}</label>' for letter, choice in zip(LETTERS, q["choices"]))
-    return (f'<div class="aq-row" data-correct="{q["correct"]}">\n<div>{focus_label(q, names)}<p><b>{n}.</b> {rich(q["question"])}</p>\n'
-            f'{choices}\n</div>\n<div class="aq-a"><b class="aq-verdict"></b> {rich(q["answer"])}{rating(q, rubric)}</div>\n</div>')
+                        f' {letter}. {rich(choice, q.get("terms"))}</label>' for letter, choice in zip(LETTERS, q["choices"]))
+    return (f'<div class="aq-row" data-correct="{q["correct"]}">\n<div>{focus_label(q, names)}{asked(n, q)}'
+            f'{choices}\n</div>\n<div class="aq-a"><b class="aq-verdict"></b> {rich(q["answer"], q.get("terms"))}{rating(q, rubric)}</div>\n</div>')
 
 
 def free_row(n: int, q: dict, given: dict, rubric: dict, names: dict, note: str = "") -> str:
     """`note`: the grader's 1 sentence on the user's answer, on the results page."""
     graded = f'<p><b>Grading:</b> {rich(note)}</p>' if note else ""
-    return (f'<div class="aq-row">\n<div>{focus_label(q, names)}<p><b>{n}.</b> {rich(q["question"])}</p>\n'
+    return (f'<div class="aq-row">\n<div>{focus_label(q, names)}{asked(n, q)}'
             f'<textarea name="q{n}" rows="2">{html.escape(given.get(f"q{n}") or "")}</textarea>\n</div>\n'
-            f'<div class="aq-a hc-card"><b>Model answer.</b> {rich(q["answer"])}{graded}{rating(q, rubric)}</div>\n</div>')
+            f'<div class="aq-a hc-card"><b>Model answer.</b> {rich(q["answer"], q.get("terms"))}{graded}{rating(q, rubric)}</div>\n</div>')
 
 
 def never_here(start_dir: str | None) -> str:

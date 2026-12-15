@@ -147,6 +147,9 @@ ANSWER_WORDS = 30
 REPHRASE_WORDS = 25         # the second wording: at most 2 sentences, ends with "?"
 TERM_WORDS = 6              # a term is a word or a short phrase
 MEANING_WORDS = 20          # its tooltip: 1 plain sentence
+NOT_A_BUG_WORDS = 80        # "Why is this not a bug?" tooltip: 1 short paragraph
+NOT_A_BUG_SENTENCES = 4
+COUNT_ASK = re.compile(r"\bhow (many|much|often|long)\b|\bwhat (number|count|share|percentage)\b", re.IGNORECASE)  # the user: no count questions
 ACRONYM = re.compile(r"\b([A-Z][A-Z0-9]*[A-Z][A-Z0-9]*)s?\b")  # API, PDF, UTF; not the single letters A to D
 SECOND_ASK = re.compile(r"\b(?:and|or|then)\s+(?:why|how|what|where|which|when|who)\b", re.IGNORECASE)
 MAX_CODE_NAMES = 1          # `code` spans or file paths in one question or option
@@ -394,7 +397,7 @@ QUESTION_SCHEMA = {"type": "object", "required": ["questions"], "properties": {"
         "choices": {"type": "array", "items": {"type": "string"}, "minItems": 4, "maxItems": 4},
         "correct": {"enum": ["A", "B", "C", "D"]},
         "repeat_of": {"type": "string"}, "focus": {"enum": ["core", "session", "recent", "repeat"]},
-        "concept": {"type": "string"}}}}}}
+        "concept": {"type": "string"}, "not_a_bug": {"type": "string"}}}}}}
 GRADE_SCHEMA = {"type": "object", "required": ["grades", "misconceptions"], "properties": {
     "grades": {"type": "array", "items": {"type": "object", "required": ["question", "grade", "explanation"],
                "additionalProperties": False, "properties": {
@@ -425,12 +428,14 @@ PLAIN_STYLE = f"""Write for a developer who reads fast and must understand each 
    - At most {CONTEXT_WORDS} words in the context sentence, {QUESTION_WORDS} in the question sentence, {CHOICE_WORDS} in an option, {ANSWER_WORDS} in an answer.
    - {PLAIN_WORDS} At most {MAX_CODE_NAMES} code name or file path in a question or option.
    - Never ask for a name (of a function, file, table, command or setting). Ask what a part does, where data goes, what happens next, or why.
+   - Never ask for a count, an amount, a share or any other number, and never ask "how many" or "how much".
    - No ticket, PR or commit numbers, no code snippets, no config values.
    - The answer follows from understanding how the system works, not from tracing or remembering code.
    - A question asks for 1 thing, and its answer is a few words or 1 sentence. If the model answer needs more facts than that, the question asks for too much: ask for 1 of them. Wrong: "When a chat goes to the human review tool, citations without a PDF link are skipped. What happens to the chat's other citations?" with the model answer "They still turn into normal links. Only the citation without a link is skipped, with reason no_url, and the export does not fail." The developer answered "they are kept", which is right, but the model answer wanted 3 facts. Right: "... What do the chat's other citations become?" with the model answer "Normal links."
    - No vague verbs such as "point to", "compare with", "handle" or "deal with": say what happens, what the user sees or where you look.
    - "rephrase": the same question asked a second way, for a reader who did not understand the first. Use other words, and make it concrete: a small example situation, and the kind of thing the answer is (a page, a link, a person, a place to look, what happens next). At most 2 sentences and {REPHRASE_WORDS} words; it ends with "?". Example for the question above: "You type a chat message and press send. What else goes to the model with your text?"
    - "terms": each technical word or phrase in the question, the "rephrase" or the options that someone new to the project might not know, such as "API route", "session" or a file name. Every acronym (even API or SQL) and every code name or file path needs one. Spell each "term" exactly as in the text, without backticks, in at most {TERM_WORDS} words. Its "meaning" is 1 plain sentence of at most {MEANING_WORDS} words, for someone who has never seen the code. The page shows it when the mouse is over the term.
+   - "not_a_bug": only on a question whose situation looks like a bug to a developer (data that seems to get lost, a failure that seems silent, a setting that seems ignored). 1 paragraph of at most {NOT_A_BUG_SENTENCES} sentences and {NOT_A_BUG_WORDS} words: why the design is intended, or what guards against the harm. The page shows it on mouse over, before the developer answers, so it must not give away the answer: do not name or hint at the right option or the model answer. If you cannot explain it without giving the answer away, explain only the general design, or leave the field out. Leave it out on questions that do not look like a bug.
    - Wrong options are clearly wrong once you know the idea. How plausible they look follows the level: obviously wrong at the lowest levels. No trick wording, no "all of the above"."""
 
 
@@ -734,7 +739,7 @@ def session_prompt(quiz_id: str) -> str:
 3. When it ends, read the report it printed. If the quiz was deferred, failed or opted out, say so in 1 line and stop.
 4. Else give short feedback: the score, then for each question the user got wrong or partly wrong, the 1 idea they missed, in 1 or 2 sentences. Check the code when you are not sure.
 5. Then answer the user's questions about the quiz and the code.
-Write for someone who reads fast: plain everyday words, short sentences, 1 idea per sentence, no unexplained acronyms. Do not change any files. If the user disputes a grade, explain it; the score stays as recorded."""
+Write for someone who reads fast: plain everyday words, short sentences, 1 idea per sentence, no unexplained acronyms. If the user disputes a grade, explain it; the score stays as recorded."""
 
 
 def config() -> dict:
@@ -1071,7 +1076,23 @@ def term_errors(n: int, q: dict) -> list[str]:
 
 def wording_errors(qs: list[dict]) -> list[str]:
     """The second wording and the term meanings, so every question is clear to someone new."""
-    return [e for n, q in enumerate(qs, 1) for e in rephrase_errors(n, q) + term_errors(n, q)]
+    return [e for n, q in enumerate(qs, 1) for e in rephrase_errors(n, q) + term_errors(n, q) + not_a_bug_errors(n, q)]
+
+
+def not_a_bug_errors(n: int, q: dict) -> list[str]:
+    """The optional "Why is this not a bug?" paragraph: short, and it must not give the answer away."""
+    if "not_a_bug" not in q:
+        return []
+    text = q["not_a_bug"]
+    if not isinstance(text, str) or not text.strip():
+        return [f'question {n} "not_a_bug" must be a paragraph, or left out']
+    errors = style_errors(f"question {n} not_a_bug", text, NOT_A_BUG_WORDS)
+    if sentences(text) > NOT_A_BUG_SENTENCES:
+        errors.append(f"question {n} not_a_bug has more than {NOT_A_BUG_SENTENCES} sentences")
+    right = q["choices"]["ABCD".index(q["correct"])] if "choices" in q else q["answer"]
+    if right.strip().rstrip(".").lower() in text.lower():
+        errors.append(f"question {n} not_a_bug gives the answer away: it contains the right answer's words")
+    return errors
 
 
 def check_wording(qs: list[dict]) -> None:
@@ -1098,6 +1119,9 @@ def style_problems(qs: list[dict]) -> list[str]:
     for n, q in enumerate(qs, 1):
         errors += style_errors(f"question {n}", q["question"], None)
         errors += question_shape_errors(n, q["question"])
+        count = COUNT_ASK.search(q["question"])
+        if count:
+            errors.append(f"question {n} asks for a count ({count.group()}): ask what happens or why instead")
         for letter, choice in zip("ABCD", q.get("choices") or []):
             errors += style_errors(f"question {n} option {letter}", choice, CHOICE_WORDS)
         errors += style_errors(f"question {n} answer", q["answer"], ANSWER_WORDS)

@@ -42,7 +42,7 @@ print("config ok")
 
 # the session command: the panel template, then claude with the session marked and only the quiz commands allowed
 p = aq.session_prompt("q9")
-assert f"{aq.CLI} run q9" in p and "in the background" in p and "Do not poll" in p and "Do not change any files" in p
+assert f"{aq.CLI} run q9" in p and "in the background" in p and "Do not poll" in p and "Do not change any files" not in p
 cmd = aq.session_command({"panel_command": ["open-panel", "-N", "{name}", "{project}", "--"]}, "q9", "/p")
 assert cmd[:5] == ["open-panel", "-N", "quiz-q9", "/p", "--"], cmd
 assert cmd[5:7] == ["--model", aq.MODEL] and cmd[7] == "--settings" and json.loads(cmd[8]) == {"env": {aq.SESSION_ENV: "q9"}}

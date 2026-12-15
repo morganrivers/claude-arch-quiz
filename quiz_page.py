@@ -35,6 +35,8 @@ STYLE = """<style>
 .aq-term:hover::after, .aq-term:focus::after { content: attr(data-tip); position: absolute; left: 0; top: 1.5em; z-index: 10;
   width: max-content; max-width: 24em; padding: 6px 9px; border-radius: 4px; background: #262626; color: #f0f0f0;
   font-size: 0.9rem; font-weight: normal; line-height: 1.35; white-space: normal; box-shadow: 0 2px 8px rgba(0,0,0,0.4); }
+.aq-bug { font-size: 0.85em; }
+.aq-bug .aq-term:hover::after, .aq-bug .aq-term:focus::after { max-width: 32em; }
 .aq-previews { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
 </style>"""
 
@@ -66,6 +68,11 @@ SCRIPT = """<script>
 </script>"""
 
 
+def tooltip(shown: str, tip: str) -> str:
+    """`shown` (already escaped) with `tip` on mouse over or keyboard focus."""
+    return f'<span class="aq-term" tabindex="0" data-tip="{html.escape(tip)}">{shown}</span>'
+
+
 def rich(text: str, terms: list[dict] | None = None) -> str:
     """Escaped text with `code` spans, and a mouse over meaning on each of `terms` (archquiz.term_errors)."""
     markup = CODE.sub(r"<code>\1</code>", html.escape(text))
@@ -74,18 +81,19 @@ def rich(text: str, terms: list[dict] | None = None) -> str:
     meaning = {html.escape(t["term"]).lower(): t["meaning"] for t in terms}
     found = re.compile(r"(?<!\w)(" + "|".join(re.escape(k) for k in sorted(meaning, key=len, reverse=True)) + r")(?!\w)",
                        re.IGNORECASE)
-    tip = lambda m: (f'<span class="aq-term" tabindex="0" data-tip="{html.escape(meaning[m.group().lower()])}">'
-                     f'{m.group()}</span>')
+    tip = lambda m: tooltip(m.group(), meaning[m.group().lower()])
     # one pass over the text between tags, so a meaning or a tag name is never matched
     return "".join(part if TAG.fullmatch(part) else found.sub(tip, part) for part in TAG.split(markup))
 
 
 def asked(n: int, q: dict) -> str:
-    """The question, then its second wording; keys written before the second wording have none."""
+    """The question, its second wording (older keys have none) and, if it looks like a bug, why it is not one."""
     terms = q.get("terms")
     again = (f'<p class="hc-muted aq-again">In other words: {rich(q["rephrase"], terms)}</p>\n'
              if q.get("rephrase") else "")
-    return f'<p><b>{n}.</b> {rich(q["question"], terms)}</p>\n{again}'
+    bug = (f'<p class="hc-muted aq-bug">{tooltip("Why is this not a bug?", q["not_a_bug"])}</p>\n'
+           if q.get("not_a_bug") else "")
+    return f'<p><b>{n}.</b> {rich(q["question"], terms)}</p>\n{again}{bug}'
 
 
 def checked(on: bool) -> str:

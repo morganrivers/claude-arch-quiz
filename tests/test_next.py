@@ -163,6 +163,8 @@ assert "second ask" in style({**plain, "question": C + "Where do chats go and ho
 assert style({**plain, "question": "Search and chat both need reports and how they were tagged. Where do they read reports from?"}) == ""
 assert "option B has 11 words" in style({**plain, "choices": ["a", " ".join(["w"] * 11), "c", "d"]})
 assert "answer has 31 words" in style({**plain, "answer": " ".join(["w"] * 31)})
+assert "asks for a count (How many)" in style({**plain, "question": "The app stores excerpts per report. How many does a report have?"})
+assert "asks for a count" not in style(plain)
 print("style ok")
 
 # second wording and term meanings
@@ -188,6 +190,15 @@ assert "without backticks" in wording({**clear, "terms": clear["terms"] + [{"ter
 assert "must be 1 sentence" in wording({**clear, "terms": clear["terms"][:2] + [{"term": "proxy.ts", "meaning": "A file. It redirects."}]})
 assert "needs \"terms\"" in wording({k: v for k, v in clear.items() if k != "terms"})
 assert wording({**clear, "choices": ["The APIs", "b", "c", "d"]}) == ""  # a plural acronym needs the singular term
+bug = {**clear, "correct": "B", "choices": ["Nothing at all", "The steps that worked", "c", "d"]}
+why = "The pipeline writes a report in one step on purpose, so a report is never half written."
+assert wording({**bug, "not_a_bug": why}) == ""
+assert "must be a paragraph" in wording({**bug, "not_a_bug": " "})
+assert "gives the answer away" in wording({**bug, "not_a_bug": why + " The steps that worked are kept."})
+assert "more than 4 sentences" in wording({**bug, "not_a_bug": "One. Two. Three. Four. Five."})
+assert "81 words" in wording({**bug, "not_a_bug": " ".join(["w"] * 81)})
+free_bug = {k: v for k, v in bug.items() if k not in ("choices", "correct")} | {"answer": "Excerpt tags."}
+assert "gives the answer away" in wording({**free_bug, "not_a_bug": "It refuses, so excerpt tags stay."})
 print("wording ok")
 
 # page: second wording and tooltips
@@ -196,6 +207,9 @@ assert "In other words: Someone not logged in" in row
 assert row.count('class="aq-term"') == 4, row  # question 3 (API route, session, proxy.ts in code), answer 1
 assert '<code><span class="aq-term" tabindex="0" data-tip="The file that sends' in row
 assert 'data-tip="A web address that gives data to code, not a page for a person."' in row
+bug_row = qp.mc_row(1, {**clear, "correct": "A", "answer": "A.", "not_a_bug": "On purpose: <never half written>."}, {}, {}, {})
+assert '<p class="hc-muted aq-bug"><span class="aq-term" tabindex="0" data-tip="On purpose: &lt;never half written&gt;.">Why is this not a bug?</span></p>' in bug_row, bug_row
+assert "aq-bug" not in row
 old_key = qp.mc_row(1, {"question": "Context. Q?", "choices": list("abcd"), "correct": "A", "answer": "A."}, {}, {}, {})
 assert "In other words" not in old_key and "aq-term" not in old_key  # keys from before the change still build
 assert qp.rich("a <b> & session", [{"term": "session", "meaning": 'says "who" & <when>'}]).endswith(

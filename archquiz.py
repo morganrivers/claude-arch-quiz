@@ -147,6 +147,7 @@ ANSWER_WORDS = 30
 REPHRASE_WORDS = 25         # the second wording: at most 2 sentences, ends with "?"
 TERM_WORDS = 6              # a term is a word or a short phrase
 MEANING_WORDS = 20          # its tooltip: 1 plain sentence
+WORDS_PER_TERM = 10         # the user wanted more tooltips: at least 1 term per this many words shown
 NOT_A_BUG_WORDS = 80        # "Why is this not a bug?" tooltip: 1 short paragraph
 NOT_A_BUG_SENTENCES = 4
 COUNT_ASK = re.compile(r"\bhow (many|much|often|long)\b|\bwhat (number|count|share|percentage)\b", re.IGNORECASE)  # the user: no count questions
@@ -434,7 +435,7 @@ PLAIN_STYLE = f"""Write for a developer who reads fast and must understand each 
    - A question asks for 1 thing, and its answer is a few words or 1 sentence. If the model answer needs more facts than that, the question asks for too much: ask for 1 of them. Wrong: "When a chat goes to the human review tool, citations without a PDF link are skipped. What happens to the chat's other citations?" with the model answer "They still turn into normal links. Only the citation without a link is skipped, with reason no_url, and the export does not fail." The developer answered "they are kept", which is right, but the model answer wanted 3 facts. Right: "... What do the chat's other citations become?" with the model answer "Normal links."
    - No vague verbs such as "point to", "compare with", "handle" or "deal with": say what happens, what the user sees or where you look.
    - "rephrase": the same question asked a second way, for a reader who did not understand the first. Use other words, and make it concrete: a small example situation, and the kind of thing the answer is (a page, a link, a person, a place to look, what happens next). At most 2 sentences and {REPHRASE_WORDS} words; it ends with "?". Example for the question above: "You type a chat message and press send. What else goes to the model with your text?"
-   - "terms": each technical word or phrase in the question, the "rephrase" or the options that someone new to the project might not know, such as "API route", "session" or a file name. Every acronym (even API or SQL) and every code name or file path needs one. Spell each "term" exactly as in the text, without backticks, in at most {TERM_WORDS} words. Its "meaning" is 1 plain sentence of at most {MEANING_WORDS} words, for someone who has never seen the code. The page shows it when the mouse is over the term.
+   - "terms": every noun or noun phrase in the question, the "rephrase" or the options that names a thing: a part of the system, a kind of data, a place, a tool or a role. Include common ones too, such as "app table", "browser cookie", "database", "column", "log file" or "server"; the developer wants a tooltip on each of them. Leave out only words for people or time, such as "user" or "day". Give at least 1 term per {WORDS_PER_TERM} words of the question, "rephrase" and options together. Every acronym (even API or SQL) and every code name or file path needs one. Spell each "term" exactly as in the text, without backticks, in at most {TERM_WORDS} words. Its "meaning" is 1 plain sentence of at most {MEANING_WORDS} words, for someone who has never seen the code. The page shows it when the mouse is over the term.
    - "not_a_bug": only on a question whose situation looks like a bug to a developer (data that seems to get lost, a failure that seems silent, a setting that seems ignored). 1 paragraph of at most {NOT_A_BUG_SENTENCES} sentences and {NOT_A_BUG_WORDS} words: why the design is intended, or what guards against the harm. The page shows it on mouse over, before the developer answers, so it must not give away the answer: do not name or hint at the right option or the model answer. If you cannot explain it without giving the answer away, explain only the general design, or leave the field out. Leave it out on questions that do not look like a bug.
    - Wrong options are clearly wrong once you know the idea. How plausible they look follows the level: obviously wrong at the lowest levels. No trick wording, no "all of the above"."""
 
@@ -1071,6 +1072,10 @@ def term_errors(n: int, q: dict) -> list[str]:
                      | {a for a in ACRONYM.findall(shown) if not re.search(rf"\b{a}\b", named)})
     if missing:
         errors.append(f"question {n} needs a term with a meaning for: {', '.join(missing)}")
+    need = words(shown) // WORDS_PER_TERM
+    if len(terms) < need:
+        errors.append(f"question {n} has {len(terms)} terms for {words(shown)} words; give at least {need}: "
+                      "every noun phrase that names a thing, even common ones such as browser cookie")
     return errors
 
 

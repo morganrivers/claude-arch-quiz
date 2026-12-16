@@ -84,7 +84,7 @@ print("session ok")
 # plan + validate
 plan = aq.Plan(aq.quiz_kinds(0), [], cmap[:3], 1, "convo " * 400, "Overview.", cmap[2:4], {c["id"]: c["name"] for c in cmap}, 2)
 def Q(focus, mc, **kw):
-    q = {"question": "Context. Q?", "rephrase": "Put another way, what?", "terms": [], "answer": "A.", "focus": focus, **kw}
+    q = {"question": "Context. Q?", "rephrase": "Put another way, what?", "terms": [{"term": "Context", "meaning": "The part of the system the question is about."}], "answer": "A.", "focus": focus, **kw}
     if mc: q.update(choices=["a", "b", "c", "d"], correct="B")
     return q
 ok = {"questions": [Q("core", True, concept="c0"), Q("session", True), Q("core", False, concept="c1"), Q("core", False, concept="c2")]}
@@ -190,6 +190,8 @@ assert "without backticks" in wording({**clear, "terms": clear["terms"] + [{"ter
 assert "must be 1 sentence" in wording({**clear, "terms": clear["terms"][:2] + [{"term": "proxy.ts", "meaning": "A file. It redirects."}]})
 assert "needs \"terms\"" in wording({k: v for k, v in clear.items() if k != "terms"})
 assert wording({**clear, "choices": ["The APIs", "b", "c", "d"]}) == ""  # a plural acronym needs the singular term
+long = {**clear, "choices": ["a b c d e f g h i j"] * 4}  # 15 + 11 + 40 words shown
+assert "has 3 terms for 66 words; give at least 6" in wording(long), wording(long)
 bug = {**clear, "correct": "B", "choices": ["Nothing at all", "The steps that worked", "c", "d"]}
 why = "The pipeline writes a report in one step on purpose, so a report is never half written."
 assert wording({**bug, "not_a_bug": why}) == ""

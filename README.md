@@ -7,7 +7,7 @@ Claude goes on with your request meanwhile. Each quiz has:
 
 - a short overview of the project, and 2 concepts to read; later quizzes test them;
 - 4 questions: most test essential concepts of the project, 1 asks what the session's work shows about the code;
-- grading by Claude, with the correct answers and what you missed.
+- grading by the quiz's own Claude session, so you can chat with the grader, with the correct answers and what you missed.
 
 Missed questions come back until you get them right. The level moves 1 step after every quiz, toward 80% correct.
 You can open each quiz in its own Claude session, to chat about the result.

@@ -46,7 +46,8 @@ assert f"{aq.CLI} run q9" in p and "in the background" in p and "Do not poll" in
 cmd = aq.session_command({"panel_command": ["open-panel", "-N", "{name}", "{project}", "--"]}, "q9", "/p")
 assert cmd[:5] == ["open-panel", "-N", "quiz-q9", "/p", "--"], cmd
 assert cmd[5:7] == ["--model", aq.MODEL] and cmd[7] == "--settings" and json.loads(cmd[8]) == {"env": {aq.SESSION_ENV: "q9"}}
-assert cmd[9:12] == ["--allowedTools", f"Bash({aq.CLI} run q9)", f"Bash({aq.CLI} report q9)"] and cmd[12:] == ["--", p], cmd
+assert cmd[9:13] == ["--allowedTools", f"Bash({aq.CLI} run q9)", f"Bash({aq.CLI} report q9)", f"Bash({aq.CLI} grade q9:*)"], cmd
+assert cmd[13:-2] == aq.READ_TOOLS and cmd[-2:] == ["--", p], cmd  # it reads the code to check answers
 print("prompt ok")
 
 # open_session runs the close command, then the panel command

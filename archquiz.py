@@ -6,16 +6,18 @@ A UserPromptSubmit hook in all interactive sessions asks ActivityWatch's AFK wat
 in a git repo opens a quiz session (`archquiz session`) and returns at once, so the session goes on with the
 user's request. The quiz session is an interactive Claude session in the project, in a new terminal that the
 panel_command of CONFIG opens, named QUIZ_PANEL_PREFIX + the quiz id: it runs `archquiz run`, which starts the worker
-detached (closing the session does not end the quiz) and then prints the report, so the user can chat with it about
-the result. The optional close_panels_command closes earlier quiz sessions first. Without a panel_command the worker
+detached (closing the session does not end the quiz) and then prints the grading task or the report, so the user can
+chat with it about the result. The optional close_panels_command closes earlier quiz sessions first. Without a panel_command the worker
 runs alone, with no chat session. The worker runs `claude -p` (Opus, on the subscription) to write a quiz on the architecture of the
 session's git repo (2 multiple choice and 2 free text questions): SESSION_QUESTIONS ask what the work of the session
 that fired it shows about the code (its conversation; with too little conversation, or one not about this project, the
 last RECENT_WORK_DAYS of git work), the other new questions test essential concepts of the project (concepts.py: a
 concept map per project, weak concepts asked more often). The page opens with an
 overview of the project and PREVIEW_N concept summaries to read, which later quizzes test, shows it in its own kb window (`htmlcarbon window`,
-page from quiz_page.py), waits for the user, grades the free text with a second `claude -p`, records the quiz and
-shows the results in the window. One quiz is open at a time. A worker that fails cancels its quiz without penalty and
+page from quiz_page.py) and waits for the user. Then the quiz session grades the free text, so the user can chat with
+the grader: `run` returns and prints the grading task, and the session records its grades with `archquiz grade`, which
+shows the results in the window. If the session closes ungraded, the worker resumes it headless (`claude -p --resume`)
+to grade; if that fails too, or the quiz has no session, a separate `claude -p` grades. One quiz is open at a time. A worker that fails cancels its quiz without penalty and
 sends a desktop notification. Log: WORKER_LOG.
 "Later", or closing the window unsent, defers the quiz: it comes back after LATER_MIN minutes of active work.
 "Never quiz here" on the page opts out the folder the session started in: sessions started in exactly that
@@ -32,8 +34,10 @@ Top-level imports stay stdlib only, so other hooks can import QUIZ_MARKER from h
 """
 import argparse
 import contextlib
+import errno
 import random
 import fcntl
+import select
 import json
 import os
 import re
@@ -82,6 +86,10 @@ ROLLING = 10                # quizzes in the rolling mean on the page
 FREE_GRADE_MAX = 10           # free text answers get a grade 0 to 10, stored as score = grade / 10
 QUIZ_PANEL_PREFIX = "quiz-"  # names of quiz sessions
 SESSION_ENV = "ARCH_QUIZ_SESSION"  # set in quiz sessions (claude --settings env): their prompts never fire a quiz
+# The user wants to chat with the grader: the quiz session grades. Claude Code sets these 2 in its Bash tool.
+GRADER_PID_ENV, GRADER_SESSION_ENV = "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID"
+PIDFD_OPEN_SYSCALL = 434  # the same number on x86_64 and arm64
+READY_FD_ENV = "ARCH_QUIZ_READY_FD"  # `run` reads this pipe: the worker writes to it once the answers are in
 CONFIG = Path(os.environ.get("ARCH_QUIZ_CONFIG", Path.home() / ".config/arch-quiz/config.json"))
 CONFIG_KEYS = {"panel_command", "close_panels_command", "meeting_events_command"}  # commands: lists of strings, {placeholders}
 # The user: no quiz during a meeting with a video call. meeting_events_command prints the calendar events running now
@@ -471,15 +479,10 @@ The quiz builds essential understanding: what the developer must know to work on
 5. Return the questions as structured output, in this order: the multiple choice questions with "choices" (4 options, no "A." prefix: the page adds the letters) and "correct" (A to D); then the free text questions, without "choices" or "correct". Each "answer" is at most {MAX_ANSWER_SENTENCES} short sentences: for multiple choice it says why the right option is right; for free text it is the model answer: the 1 thing the question asks, in a few words or {FREE_ANSWER_SENTENCES} sentence. "concept" goes on "core" questions only. Plain text only; `backticks` become code. The developer must be able to read and answer in under {minutes} minutes.{convo}"""
 
 
-def ask_claude(prompt: str, schema: dict, cwd: str, tools: list[str]) -> dict:
-    """Structured output of a `claude -p` run on the user's subscription. --safe-mode keeps the user's hooks out,
-    this quiz hook among them."""
+def run_claude(args: list[str], prompt: str, cwd: str) -> dict:
+    """The result event of a `claude -p` run on the user's subscription; a run that would bill per token is stopped."""
     env = {k: v for k, v in os.environ.items() if k not in API_ENV and not k.startswith("CLAUDE_CODE_USE_")}
-    cmd = [str(CLAUDE), "-p", "--safe-mode", "--no-session-persistence", "--model", MODEL,
-           "--output-format", "stream-json", "--verbose", "--json-schema", json.dumps(schema),
-           "--permission-mode", "dontAsk", "--tools", ",".join(sorted({t.split("(")[0] for t in tools})) or ""]
-    if tools:
-        cmd += ["--allowedTools", ",".join(tools)]
+    cmd = [str(CLAUDE), "-p", "--model", MODEL, "--output-format", "stream-json", "--verbose", *args]
     proc = subprocess.Popen([*cmd, "--", prompt], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
     result = None
@@ -494,8 +497,20 @@ def ask_claude(prompt: str, schema: dict, cwd: str, tools: list[str]) -> dict:
         if event.get("type") == "result":
             result = event
     err = proc.stderr.read()
-    if proc.wait() != 0 or result is None or result.get("is_error") or "structured_output" not in result:
+    if proc.wait() != 0 or result is None or result.get("is_error"):
         raise RuntimeError(f"claude -p failed (exit {proc.returncode}): {(result or {}).get('result') or err.strip()[-500:]}")
+    return result
+
+
+def ask_claude(prompt: str, schema: dict, cwd: str, tools: list[str]) -> dict:
+    """Structured output of a `claude -p` run. --safe-mode keeps the user's hooks out, this quiz hook among them."""
+    args = ["--safe-mode", "--no-session-persistence", "--json-schema", json.dumps(schema),
+            "--permission-mode", "dontAsk", "--tools", ",".join(sorted({t.split("(")[0] for t in tools})) or ""]
+    if tools:
+        args += ["--allowedTools", ",".join(tools)]
+    result = run_claude(args, prompt, cwd)
+    if "structured_output" not in result:
+        raise RuntimeError(f"claude -p gave no structured output: {str(result.get('result'))[-500:]}")
     return result["structured_output"]
 
 
@@ -560,14 +575,42 @@ def given_answers(key: list[dict], values: dict) -> list[str]:
     return [(values.get(f"q{n}") or "").strip() for n in range(1, len(key) + 1)]
 
 
-def grade(quiz_id: str, project: str, key: list[dict], values: dict) -> tuple[dict, str]:
-    """The record for `record_result`, and Claude's misconceptions paragraph."""
+def free_answered(key: list[dict], given: list[str]) -> list[int]:
+    return [n for n, (q, a) in enumerate(zip(key, given), 1) if "choices" not in q and a]
+
+
+def grade_task(project: str, key: list[dict], values: dict) -> str:
     given = given_answers(key, values)
-    free_answered = [n for n, (q, a) in enumerate(zip(key, given), 1) if "choices" not in q and a]
-    graded = ask_claude(grade_prompt(project, key, given, free_answered), GRADE_SCHEMA, project, READ_TOOLS)
+    return grade_prompt(project, key, given, free_answered(key, given))
+
+
+def grade(quiz_id: str, project: str, key: list[dict], values: dict) -> tuple[dict, str]:
+    """A separate `claude -p` grades: for a quiz with no quiz session, or one whose session never graded it."""
+    return ask_checked(f"{quiz_id}: grades", grade_task(project, key, values), GRADE_SCHEMA, project, READ_TOOLS,
+                       lambda graded: graded_result(key, values, graded))
+
+
+def graded_result(key: list[dict], values: dict, graded) -> tuple[dict, str]:
+    """The record for `record_result` and the misconceptions paragraph, from grades in GRADE_SCHEMA form.
+    Loud errors, so the grader fixes its grades and sends them again."""
+    given = given_answers(key, values)
+    expected = free_answered(key, given)
+    if not isinstance(graded, dict) or not isinstance(graded.get("grades"), list):
+        sys.exit('grade: need a JSON object with "grades" (a list) and "misconceptions"')
+    misconceptions = graded.get("misconceptions")
+    if not isinstance(misconceptions, str) or not misconceptions.strip():
+        sys.exit('grade: "misconceptions" must be a paragraph')
+    for g in graded["grades"]:
+        if not isinstance(g, dict) or not isinstance(g.get("question"), int):
+            sys.exit(f'grade: each grade needs "question" (a number), "grade" and "explanation": {g}')
+        if not (isinstance(g.get("grade"), int) and 0 <= g["grade"] <= FREE_GRADE_MAX):
+            sys.exit(f'grade: question {g["question"]} grade must be a whole number 0 to {FREE_GRADE_MAX}')
+        if not isinstance(g.get("explanation"), str) or not g["explanation"].strip():
+            sys.exit(f'grade: question {g["question"]} needs an "explanation" of 1 sentence')
     grades = {g["question"]: g for g in graded["grades"]}
-    if sorted(grades) != free_answered:
-        raise RuntimeError(f"grading returned questions {sorted(grades)}, expected {free_answered}")
+    if sorted(grades) != expected or len(grades) != len(graded["grades"]):
+        sys.exit(f"grade: grade the answered free text questions {expected or 'none'}, each once; "
+                 f"got {[g['question'] for g in graded['grades']]}")
     questions = []
     for n, (q, a) in enumerate(zip(key, given), 1):
         if "choices" in q:
@@ -578,7 +621,7 @@ def grade(quiz_id: str, project: str, key: list[dict], values: dict) -> tuple[di
             questions.append({"kind": "free", "question": q["question"], "correct": q["answer"], "user_answer": a,
                               "score": g["grade"] / FREE_GRADE_MAX, "explanation": g["explanation"]})
     difficulty = values.get("difficulty")
-    return {"user_difficulty": int(difficulty) if difficulty else None, "questions": questions}, graded["misconceptions"]
+    return {"user_difficulty": int(difficulty) if difficulty else None, "questions": questions}, misconceptions
 
 
 def window_floats() -> bool:
@@ -656,8 +699,36 @@ def still_open(quiz_id: str, **fields) -> bool:
     return False
 
 
-def run_quiz(quiz_id: str) -> None:
+def answers_path(quiz_id: str) -> Path:
+    return PAGES / f"{quiz_id}.answers.json"
+
+
+def quiz_page(quiz_id: str, p: dict, key: list[dict], intro: dict) -> partial:
+    """The quiz page builder: with no more arguments it asks, with given and result it shows the results."""
     from quiz_page import build
+    return partial(build, quiz_id, Path(p["project"]).name, key, RUBRIC, EVERY, LATER, intro=intro,
+                   level_line=f"Quiz level {p['level']} of {MAX_LEVEL}. {level_rule()}")
+
+
+def finish(quiz_id: str, result: dict, misconceptions: str) -> None:
+    """Records a graded quiz and shows its results in the quiz window."""
+    with locked_state() as state:
+        if quiz_id not in state["pending"]:
+            sys.exit(f"grade: no open quiz {quiz_id}; open: {sorted(state['pending'])}")
+        p = dict(state["pending"][quiz_id])
+    stored = json.loads(key_path(quiz_id).read_text())
+    values = json.loads(answers_path(quiz_id).read_text())
+    score, next_quiz = record_result(quiz_id, {**result, "misconceptions": misconceptions})
+    grades = ", ".join(f"question {n} {round(q['score'] * FREE_GRADE_MAX)}/{FREE_GRADE_MAX}"
+                       for n, q in enumerate(result["questions"], 1) if q["kind"] == "free" and q["user_answer"])
+    summary = f"{score:.0f}%" + (f", {grades}" if grades else "")
+    fragment = PAGES / f"{quiz_id}.html"
+    fragment.write_text(quiz_page(quiz_id, p, stored["questions"], stored["intro"])(
+        given=values, result=(f"{summary}. {next_quiz}", misconceptions, [q["explanation"] for q in result["questions"]])))
+    show_window(fragment, f"{QUIZ_MARKER} {quiz_id}: {summary}", wait=False)
+
+
+def run_quiz(quiz_id: str) -> None:
     with locked_state() as state:
         if quiz_id not in state["pending"]:
             sys.exit(f"worker: no open quiz {quiz_id}; open: {sorted(state['pending'])}")
@@ -670,9 +741,7 @@ def run_quiz(quiz_id: str) -> None:
     PAGES.mkdir(parents=True, exist_ok=True)
     key_path(quiz_id).write_text(json.dumps({"questions": key, "intro": plan.intro()}, indent=1))
     fragment = PAGES / f"{quiz_id}.html"
-    page = partial(build, quiz_id, Path(project).name, key, RUBRIC, EVERY, LATER, intro=plan.intro(),
-                   level_line=f"Quiz level {plan.level} of {MAX_LEVEL}. {level_rule()}")
-    fragment.write_text(page(start_dir=p.get("start_dir")))
+    fragment.write_text(quiz_page(quiz_id, {**p, "level": plan.level}, key, plan.intro())(start_dir=p.get("start_dir")))
     close_window()  # the results of an earlier quiz may still be open in the one quiz window
     log(f"{quiz_id}: questions written; window open")
     sent = show_window(fragment, f"{QUIZ_MARKER} {quiz_id}", wait=True)
@@ -686,14 +755,92 @@ def run_quiz(quiz_id: str) -> None:
     elif values.get("later") == "yes" or not any(given_answers(key, values)):
         log(f"{quiz_id}: {defer_quiz(quiz_id)} ({'Later' if values.get('later') else 'sent blank'})")
     else:
-        result, misconceptions = grade(quiz_id, project, key, values)
-        score, next_quiz = record_result(quiz_id, {**result, "misconceptions": misconceptions})
-        grades = ", ".join(f"question {n} {round(q['score'] * FREE_GRADE_MAX)}/{FREE_GRADE_MAX}"
-                           for n, q in enumerate(result["questions"], 1) if q["kind"] == "free" and q["user_answer"])
-        summary = f"{score:.0f}%" + (f", {grades}" if grades else "")
-        fragment.write_text(page(given=values, result=(f"{summary}. {next_quiz}", misconceptions,
-                                                       [q["explanation"] for q in result["questions"]])))
-        show_window(fragment, f"{QUIZ_MARKER} {quiz_id}: {summary}", wait=False)
+        answers_path(quiz_id).write_text(json.dumps(values))
+        with locked_state() as state:
+            grader = state["pending"].get(quiz_id, {}).get("grader")
+        if grader:
+            hand_to_session(quiz_id, project, grader)
+        else:
+            finish(quiz_id, *grade(quiz_id, project, key, values))
+
+
+def ungraded(quiz_id: str) -> bool:
+    with locked_state() as state:
+        return quiz_id in state["pending"]
+
+
+def pidfd_open(pid: int) -> int:
+    """os.pidfd_open; the conda Python builds lack it, so the same Linux system call through libc."""
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    import ctypes
+    fd = ctypes.CDLL(None, use_errno=True).syscall(PIDFD_OPEN_SYSCALL, pid, 0)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err)) if err != errno.ESRCH else ProcessLookupError(err, os.strerror(err))
+    return fd
+
+
+def wait_for_exit(pid: int) -> None:
+    """Blocks until process pid ends; returns at once if it is gone. A pidfd, so no polling."""
+    try:
+        fd = pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        select.select([fd], [], [])
+    finally:
+        os.close(fd)
+
+
+def grader_tools(quiz_id: str) -> list[str]:
+    """What the quiz session may do without asking: run its quiz, grade it, and read the code to check answers."""
+    return [f"Bash({CLI} run {quiz_id})", f"Bash({CLI} report {quiz_id})", f"Bash({CLI} grade {quiz_id}:*)", *READ_TOOLS]
+
+
+def session_grading_task(quiz_id: str) -> str:
+    """What `run` prints once the user sent the quiz: the quiz session grades it."""
+    with locked_state() as state:
+        project = state["pending"][quiz_id]["project"]
+    task = grade_task(project, load_key(quiz_id), json.loads(answers_path(quiz_id).read_text()))
+    shape = ('{"grades": [{"question": <number>, "grade": <0 to %d>, "explanation": "<1 sentence>"}], '
+             '"misconceptions": "<the paragraph>"}' % FREE_GRADE_MAX)
+    return f"""The user sent quiz {quiz_id}. You grade it now, before you discuss any answer with the user.
+{task}
+3. Save the grades: run `{CLI} grade {quiz_id} '<json>'`, with <json> on 1 line in this form: {shape}
+   Inside the JSON, write each apostrophe as \\u0027, so the shell quotes stay whole. If the command prints an error, fix the JSON and run it again.
+   It records the quiz, shows the results in the quiz window and prints the report."""
+
+
+def hand_to_session(quiz_id: str, project: str, grader: dict) -> None:
+    """The quiz session grades: `run` returns with the grading task. If the session closes ungraded, it is resumed
+    headless to grade, so its conversation holds the grades; if that fails too, a separate `claude -p` grades, loudly."""
+    fd = int(os.environ[READY_FD_ENV])  # KeyError: a grader is set only by `run`, which passes the pipe
+    try:
+        os.write(fd, b"answers in\n")
+    except BrokenPipeError:
+        log(f"{quiz_id}: `run` is gone, so the quiz session closed before the user sent the quiz")
+    finally:
+        os.close(fd)
+    log(f"{quiz_id}: answers in; the quiz session (pid {grader['pid']}) grades")
+    wait_for_exit(grader["pid"])
+    if not ungraded(quiz_id):
+        return
+    log(f"{quiz_id}: the quiz session closed before grading; resuming session {grader['session']} to grade")
+    prompt = (f"{session_grading_task(quiz_id)}\nThe user closed this session before you graded. Grade now; "
+              f"the user reads the results in the quiz window and may resume this session to chat.")
+    try:
+        run_claude(["--safe-mode", "--resume", grader["session"], "--settings", json.dumps({"env": {SESSION_ENV: quiz_id}}),
+                    "--permission-mode", "dontAsk", "--allowedTools", ",".join(grader_tools(quiz_id))], prompt, project)
+    except RuntimeError as e:
+        log(f"{quiz_id}: resuming the quiz session failed: {e}")
+    if ungraded(quiz_id):
+        log(f"{quiz_id}: still ungraded after resuming the quiz session; a separate claude -p grades it")
+        notify(f"Quiz {quiz_id}: the quiz session did not grade it, so a separate Claude run grades it. Log: {EVENTS}")
+        with locked_state() as state:
+            if quiz_id not in state["pending"]:
+                return
+        finish(quiz_id, *grade(quiz_id, project, load_key(quiz_id), json.loads(answers_path(quiz_id).read_text())))
 
 
 def notify(text: str) -> None:
@@ -723,23 +870,27 @@ def worker(quiz_id: str) -> None:
         raise
 
 
-def spawn(command: str, quiz_id: str) -> subprocess.Popen:
+def spawn(command: str, quiz_id: str, ready_fd: int | None = None) -> subprocess.Popen:
     """Detached from the caller: closing the quiz session's panel does not end the quiz."""
     DATA.mkdir(parents=True, exist_ok=True)
     with WORKER_LOG.open("a") as out:
         out.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} {command} {quiz_id}\n")
         out.flush()
+        if ready_fd is None:
+            return subprocess.Popen([str(CLI), command, quiz_id], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                    start_new_session=True)
         return subprocess.Popen([str(CLI), command, quiz_id], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                start_new_session=True)
+                                start_new_session=True, pass_fds=(ready_fd,), env={**os.environ, READY_FD_ENV: str(ready_fd)})
 
 
 def session_prompt(quiz_id: str) -> str:
-    return f"""You run architecture quiz {quiz_id} for the user, on the project in this folder.
-1. Run `{CLI} run {quiz_id}` with the Bash tool in the background. It writes the questions, opens the quiz window, waits for the user's answers, grades them and then prints a report. It can take an hour. Do not poll it: you get a notice when it ends.
+    return f"""You run architecture quiz {quiz_id} for the user, on the project in this folder, and you grade it.
+1. Run `{CLI} run {quiz_id}` with the Bash tool in the background. It writes the questions, opens the quiz window and waits for the user's answers. It can take an hour. Do not poll it: you get a notice when it ends.
 2. Tell the user in 1 line: the quiz opens in its own window in about 2 minutes, and they can chat here about it after they send it.
-3. When it ends, read the report it printed. If the quiz was deferred, failed or opted out, say so in 1 line and stop.
-4. Else give short feedback: the score, then for each question the user got wrong or partly wrong, the 1 idea they missed, in 1 or 2 sentences. Check the code when you are not sure.
-5. Then answer the user's questions about the quiz and the code.
+3. When it ends, read what it printed. If the quiz was deferred, failed or opted out, say so in 1 line and stop.
+4. If it printed a grading task, do it at once, before you write anything to the user. Check the code when you are not sure of an answer. Its last step records the grades and prints the report.
+5. Give short feedback from the report: the score, then for each question the user got wrong or partly wrong, the 1 idea they missed, in 1 or 2 sentences.
+6. Then answer the user's questions about the quiz and the code.
 Write for someone who reads fast: plain everyday words, short sentences, 1 idea per sentence, no unexplained acronyms. If the user disputes a grade, explain it; the score stays as recorded."""
 
 
@@ -763,7 +914,7 @@ def fill(template: list[str], **values: str) -> list[str]:
 def session_command(cfg: dict, quiz_id: str, project: str) -> list[str]:
     """panel_command, then the claude arguments: SESSION_ENV marks the session, and it may run only the quiz."""
     claude_args = ["--model", MODEL, "--settings", json.dumps({"env": {SESSION_ENV: quiz_id}}),
-                   "--allowedTools", f"Bash({CLI} run {quiz_id})", f"Bash({CLI} report {quiz_id})", "--", session_prompt(quiz_id)]
+                   "--allowedTools", *grader_tools(quiz_id), "--", session_prompt(quiz_id)]
     return fill(cfg["panel_command"], name=QUIZ_PANEL_PREFIX + quiz_id, project=project) + claude_args
 
 
@@ -799,11 +950,42 @@ def open_session(quiz_id: str) -> None:
 
 
 def run(quiz_id: str) -> None:
-    """The `run` command, from the quiz session: the worker, then its report."""
-    code = spawn("worker", quiz_id).wait()
+    """The `run` command, from the quiz session: the worker, then the grading task for the session once the user
+    sent the quiz, or the report if the quiz ended another way. Outside a Claude Code session, the worker grades."""
+    pid, session = os.environ.get(GRADER_PID_ENV), os.environ.get(GRADER_SESSION_ENV)
+    if pid and session:
+        assert "claude" in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace"), f"{GRADER_PID_ENV}={pid} is not Claude"
+        if not still_open(quiz_id, grader={"pid": int(pid), "session": session}):
+            sys.exit(f"run: quiz {quiz_id} is not open")
+    else:
+        log(f"{quiz_id}: run outside a Claude Code session ({GRADER_PID_ENV} or {GRADER_SESSION_ENV} unset): "
+            "a separate claude -p grades it")
+    read_end, write_end = os.pipe()
+    worker_proc = spawn("worker", quiz_id, ready_fd=write_end)
+    os.close(write_end)
+    with os.fdopen(read_end) as ready:
+        answers_in = ready.read()  # blocks until the answers are in, or the worker ends
+    if answers_in:
+        print(session_grading_task(quiz_id))
+        return
+    code = worker_proc.wait()
     print(report_text(quiz_id))
     if code != 0:
         sys.exit(f"the quiz worker failed (exit {code}); its log: {WORKER_LOG}")
+
+
+def grade_command(quiz_id: str, text: str) -> None:
+    """The `grade` command, from the quiz session: checks its grades, records them, shows the results, prints the report."""
+    if not answers_path(quiz_id).exists():
+        sys.exit(f"grade: the user has not sent quiz {quiz_id}")
+    try:
+        graded = json.loads(text)
+    except json.JSONDecodeError as e:
+        sys.exit(f"grade: not valid JSON ({e})")
+    key = load_key(quiz_id)
+    finish(quiz_id, *graded_result(key, json.loads(answers_path(quiz_id).read_text()), graded))
+    log(f"{quiz_id}: graded by the quiz session")
+    print(report_text(quiz_id))
 
 
 def report_text(quiz_id: str) -> str:
@@ -1386,6 +1568,9 @@ def main() -> None:
     sub.add_parser("session", help="open the Claude panel that runs an open quiz (the hook starts it)").add_argument("quiz_id")
     sub.add_parser("run", help="run an open quiz and print its report (the quiz session runs it)").add_argument("quiz_id")
     sub.add_parser("report", help="print a finished quiz: questions, answers, grades").add_argument("quiz_id")
+    grade_parser = sub.add_parser("grade", help="record the quiz session's grades of a sent quiz (`run` prints the task)")
+    grade_parser.add_argument("quiz_id")
+    grade_parser.add_argument("grades", help="JSON: grades and misconceptions")
     sub.add_parser("start", help="start a quiz now; prints the instructions for Claude").add_argument("folder")
     sub.add_parser("render", help=f"rebuild {PAGE}")
     sub.add_parser("optin", help="quiz sessions started in this folder again").add_argument("folder")
@@ -1397,6 +1582,8 @@ def main() -> None:
         {"defer": defer, "worker": worker, "session": open_session, "run": run}[args.cmd](args.quiz_id)
     elif args.cmd == "report":
         print(report_text(args.quiz_id))
+    elif args.cmd == "grade":
+        grade_command(args.quiz_id, args.grades)
     elif args.cmd == "start":
         start(args.folder)
     elif args.cmd == "optin":

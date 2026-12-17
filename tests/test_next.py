@@ -127,8 +127,8 @@ print("page ok")
 # level rule: mean of the last 2 leveled quizzes; within 75 to 85 stays, else 1 step, clamped 1 to 10
 L = lambda *scores: [{"score_pct": x, "level": 1} for x in scores]
 assert aq.next_level(2, L(23)) == 1 and aq.next_level(2, L(90, 100)) == 3
-assert aq.next_level(4, L(70, 90)) == 4 and aq.next_level(4, L(75)) == 4 and aq.next_level(4, L(85.0)) == 4
-assert aq.next_level(4, L(74.9)) == 3 and aq.next_level(4, L(85.1)) == 4 + 1
+assert aq.next_level(4, L(60, 80)) == 4 and aq.next_level(4, L(65)) == 4 and aq.next_level(4, L(75.0)) == 4
+assert aq.next_level(4, L(64.9)) == 3 and aq.next_level(4, L(75.1)) == 4 + 1
 assert aq.next_level(4, L(0, 0, 100, 100)) == 5  # only the last 2 count
 assert aq.next_level(1, L(0)) == 1 and aq.next_level(aq.MAX_LEVEL, L(100)) == aq.MAX_LEVEL
 assert aq.next_level(3, [{"score_pct": 10}]) == 3  # quizzes before levels do not count
@@ -201,6 +201,9 @@ assert "more than 4 sentences" in wording({**bug, "not_a_bug": "One. Two. Three.
 assert "81 words" in wording({**bug, "not_a_bug": " ".join(["w"] * 81)})
 free_bug = {k: v for k, v in bug.items() if k not in ("choices", "correct")} | {"answer": "Excerpt tags."}
 assert "gives the answer away" in wording({**free_bug, "not_a_bug": "It refuses, so excerpt tags stay."})
+assert "it needs \"not_a_bug\"" in wording({**bug, "old_bug": True})
+assert wording({**bug, "old_bug": True, "not_a_bug": why}) == ""
+assert "must be true" in wording({**bug, "old_bug": "yes", "not_a_bug": why})
 print("wording ok")
 
 # page: second wording and tooltips
@@ -212,6 +215,9 @@ assert 'data-tip="A web address that gives data to code, not a page for a person
 bug_row = qp.mc_row(1, {**clear, "correct": "A", "answer": "A.", "not_a_bug": "On purpose: <never half written>."}, {}, {}, {})
 assert '<p class="hc-muted aq-bug"><span class="aq-term" tabindex="0" data-tip="On purpose: &lt;never half written&gt;.">Why is this not a bug?</span></p>' in bug_row, bug_row
 assert "aq-bug" not in row
+old_row = qp.mc_row(1, {**clear, "correct": "A", "answer": "A.", "old_bug": True, "not_a_bug": "Fixed: one span now."}, {}, {}, {})
+assert f'<p><b>1.</b> <b class="aq-old">{qp.OLD_BUG}</b> Each <span' in old_row, old_row
+assert "aq-old" not in row and "aq-old" not in bug_row
 old_key = qp.mc_row(1, {"question": "Context. Q?", "choices": list("abcd"), "correct": "A", "answer": "A."}, {}, {}, {})
 assert "In other words" not in old_key and "aq-term" not in old_key  # keys from before the change still build
 assert qp.rich("a <b> & session", [{"term": "session", "meaning": 'says "who" & <when>'}]).endswith(

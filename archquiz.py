@@ -19,7 +19,9 @@ the grader: `run` returns and prints the grading task, and the session records i
 shows the results in the window. If the session closes ungraded, the worker resumes it headless (`claude -p --resume`)
 to grade; if that fails too, or the quiz has no session, a separate `claude -p` grades. One quiz is open at a time. A worker that fails cancels its quiz without penalty and
 sends a desktop notification. Log: WORKER_LOG.
-"Later", or closing the window unsent, defers the quiz: it comes back after LATER_MIN minutes of active work.
+"Later", or closing the window unsent, defers the quiz: LATER_MIN minutes of active work later, the next quiz due in
+its project is that same quiz, with no new questions written (writing them costs Opus time), unless its questions are
+over KEEP_DAYS old.
 "Never quiz here" on the page opts out the folder the session started in: sessions started in exactly that
 folder are never quizzed (`archquiz optin <folder>` undoes it).
 A question scored below MISSED_BELOW comes back, reworded, once REPEAT_AFTER more quizzes on that project are done;
@@ -35,6 +37,7 @@ Top-level imports stay stdlib only, so other hooks can import QUIZ_MARKER from h
 import argparse
 import contextlib
 import errno
+import shutil
 import random
 import fcntl
 import select
@@ -51,6 +54,8 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
+
+from quiz_page import OLD_BUG
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -76,8 +81,11 @@ MODEL = "claude-opus-5-5"  # runs on the Claude subscription only, never on per 
 API_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")  # set, claude -p would bill per token
 READ_TOOLS = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(ls:*)"]
 
-EVERY_MIN = 20             # minutes of active work between quizzes
-LATER_MIN = 10             # minutes of active work before a deferred quiz comes back
+EVERY_MIN = 30             # minutes of active work between quizzes
+LATER_MIN = EVERY_MIN      # the user: Later puts the same quiz off by one normal gap
+KEEP_DAYS = 7              # a deferred quiz comes back only this long after its questions were written: code changes
+# belong to 1 showing of a quiz, not to its questions, so a kept quiz drops them; the window times feed the time plots
+SHOWING_FIELDS = ("grader", "window_opened", "window_closed")
 AW_EVENTS = f"http://localhost:5600/api/0/buckets/aw-watcher-afk_{socket.gethostname()}/events"
 AW_TIMEOUT_S = 3            # the hook has 10 s in all
 ABANDON_AFTER_S = 12 * 3600  # an open quiz nobody answered or deferred counts as a deferral after this
@@ -90,6 +98,7 @@ SESSION_ENV = "ARCH_QUIZ_SESSION"  # set in quiz sessions (claude --settings env
 GRADER_PID_ENV, GRADER_SESSION_ENV = "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID"
 PIDFD_OPEN_SYSCALL = 434  # the same number on x86_64 and arm64
 READY_FD_ENV = "ARCH_QUIZ_READY_FD"  # `run` reads this pipe: the worker writes to it once the answers are in
+ANSWERS_IN = "answers in\n"  # 1 line: other processes may hold the pipe open (see `run`), so its end comes late
 CONFIG = Path(os.environ.get("ARCH_QUIZ_CONFIG", Path.home() / ".config/arch-quiz/config.json"))
 CONFIG_KEYS = {"panel_command", "close_panels_command", "meeting_events_command"}  # commands: lists of strings, {placeholders}
 # The user: no quiz during a meeting with a video call. meeting_events_command prints the calendar events running now
@@ -117,7 +126,7 @@ MAX_PAUSE_H = 24            # the user's limit: quizzes can be paused, never swi
 # 85% rule of Wilson et al. 2019; about 80% in Rosenshine's review of teaching). The user's rule: the mean of the last
 # LEVEL_WINDOW quizzes decides; within TARGET_BAND of the target the level stays.
 START_LEVEL = 1             # start easy; the level then moves toward TARGET_PCT
-TARGET_PCT = 80
+TARGET_PCT = 70
 TARGET_BAND = 5
 LEVEL_WINDOW = 2
 LEVELS = {
@@ -220,6 +229,7 @@ def locked_state():
         migrate(state)
         state.setdefault("opted_out", [])
         state.setdefault("sessions", {})
+        state.setdefault("kept", {})  # deferred quizzes whose questions come back: quiz id -> its pending entry
         yield state
         tmp = STATE.with_suffix(".tmp")
         tmp.write_text(json.dumps(state, indent=1))
@@ -282,9 +292,48 @@ def quiz_kinds(n_repeats: int) -> list[str]:
     return ["mc"] * MC_QUESTIONS + ["free"] * (total - MC_QUESTIONS)
 
 
+def new_quiz_id() -> str:
+    return f"{time.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6]}"
+
+
+def keep(state: dict, quiz_id: str, p: dict) -> bool:
+    """Keeps a deferred quiz with written questions, to come back as it is; 1 per project, the newest."""
+    if not key_path(quiz_id).exists() or answers_path(quiz_id).exists():
+        return False  # no questions written yet, or answers sent: nothing to ask again
+    for old, k in list(state["kept"].items()):
+        if k["project"] == p["project"]:
+            del state["kept"][old]
+            log(f"{old}: dropped from the kept quizzes; {quiz_id} on the same project replaces it")
+    state["kept"][quiz_id] = {k: v for k, v in p.items() if k not in SHOWING_FIELDS}
+    return True
+
+
+def take_kept(state: dict, project: str) -> tuple[str, dict] | None:
+    """The project's kept quiz, if its questions are recent enough; drops the kept quizzes that are too old."""
+    for quiz_id in list(state["kept"]):
+        if not key_path(quiz_id).exists():
+            del state["kept"][quiz_id]
+            log(f"{quiz_id}: dropped from the kept quizzes: its questions file {key_path(quiz_id)} is gone")
+        elif time.time() - key_path(quiz_id).stat().st_mtime > KEEP_DAYS * 86400:
+            del state["kept"][quiz_id]
+            log(f"{quiz_id}: dropped from the kept quizzes: its questions are over {KEEP_DAYS} days old")
+    found = [q for q, k in state["kept"].items() if k["project"] == project]
+    assert len(found) <= 1, f"keep() keeps 1 quiz per project; {project} has {found}"
+    return (found[0], state["kept"].pop(found[0])) if found else None
+
+
 def open_quiz(state: dict, session: str, project: str, start_dir: str | None, transcript: str | None) -> str:
-    """Adds a pending quiz; the one place that decides what a new quiz carries (its repeats among them)."""
-    quiz_id = f"{time.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6]}"
+    """Adds a pending quiz; the one place that decides what a new quiz carries (its repeats among them).
+    A kept quiz of the project comes back with its questions, under a new id: a worker of its earlier showing may
+    still wait on its window, and the page stores its shown answers by quiz id."""
+    quiz_id = new_quiz_id()
+    kept = take_kept(state, project)
+    if kept:
+        old, p = kept
+        shutil.copy2(key_path(old), key_path(quiz_id))  # copy2 keeps the file time: the age of the questions
+        state["pending"][quiz_id] = {**p, "session": session, "start_dir": start_dir, "started": time.time(), "kept_from": old}
+        log(f"{quiz_id}: the kept quiz {old} comes back with its questions")
+        return quiz_id
     state["pending"][quiz_id] = {"session": session, "project": project, "start_dir": start_dir, "transcript": transcript,
                                  "started": time.time(), "repeats": [r["id"] for r in due_repeats(project)],
                                  "level": state.get("level", START_LEVEL)}
@@ -366,15 +415,17 @@ def make_plan(quiz_id: str, p: dict, rng: random.Random) -> Plan:
                 previews, {c["id"]: c["name"] for c in cmap["concepts"]}, p.get("level", START_LEVEL))
 
 
-def apply_deferral(state: dict) -> None:
+def apply_deferral(state: dict, quiz_id: str, p: dict) -> bool:
+    """Restarts the clock and keeps the quiz to come back; True if it was kept."""
     restart_clock(state, LATER_MIN)
+    return keep(state, quiz_id, p)
 
 
 def expire_abandoned(state: dict) -> None:
     for quiz_id, p in list(state["pending"].items()):
         if time.time() - p["started"] > ABANDON_AFTER_S:
             del state["pending"][quiz_id]
-            apply_deferral(state)
+            apply_deferral(state, quiz_id, p)
             append_quiz({**p, "quiz_id": quiz_id, "status": "abandoned", "finished": time.time()})
             log(f"{quiz_id}: open for over {ABANDON_AFTER_S // 3600} h, counted as a deferral")
 
@@ -406,7 +457,7 @@ QUESTION_SCHEMA = {"type": "object", "required": ["questions"], "properties": {"
         "choices": {"type": "array", "items": {"type": "string"}, "minItems": 4, "maxItems": 4},
         "correct": {"enum": ["A", "B", "C", "D"]},
         "repeat_of": {"type": "string"}, "focus": {"enum": ["core", "session", "recent", "repeat"]},
-        "concept": {"type": "string"}, "not_a_bug": {"type": "string"}}}}}}
+        "concept": {"type": "string"}, "not_a_bug": {"type": "string"}, "old_bug": {"type": "boolean"}}}}}}
 GRADE_SCHEMA = {"type": "object", "required": ["grades", "misconceptions"], "properties": {
     "grades": {"type": "array", "items": {"type": "object", "required": ["question", "grade", "explanation"],
                "additionalProperties": False, "properties": {
@@ -445,6 +496,7 @@ PLAIN_STYLE = f"""Write for a developer who reads fast and must understand each 
    - "rephrase": the same question asked a second way, for a reader who did not understand the first. Use other words, and make it concrete: a small example situation, and the kind of thing the answer is (a page, a link, a person, a place to look, what happens next). At most 2 sentences and {REPHRASE_WORDS} words; it ends with "?". Example for the question above: "You type a chat message and press send. What else goes to the model with your text?"
    - "terms": every noun or noun phrase in the question, the "rephrase" or the options that names a thing: a part of the system, a kind of data, a place, a tool or a role. Include common ones too, such as "app table", "browser cookie", "database", "column", "log file" or "server"; the developer wants a tooltip on each of them. Leave out only words for people or time, such as "user" or "day". Give at least 1 term per {WORDS_PER_TERM} words of the question, "rephrase" and options together. Every acronym (even API or SQL) and every code name or file path needs one. Spell each "term" exactly as in the text, without backticks, in at most {TERM_WORDS} words. Its "meaning" is 1 plain sentence of at most {MEANING_WORDS} words, for someone who has never seen the code. The page shows it when the mouse is over the term.
    - "not_a_bug": only on a question whose situation looks like a bug to a developer (data that seems to get lost, a failure that seems silent, a setting that seems ignored). 1 paragraph of at most {NOT_A_BUG_SENTENCES} sentences and {NOT_A_BUG_WORDS} words: why the design is intended, or what guards against the harm. The page shows it on mouse over, before the developer answers, so it must not give away the answer: do not name or hint at the right option or the model answer. If you cannot explain it without giving the answer away, explain only the general design, or leave the field out. Leave it out on questions that do not look like a bug.
+   - "old_bug": true only on a question about a bug that the code has since fixed, so the code no longer works the way the question describes. The page then starts the question with "{OLD_BUG}" in bold; do not write that yourself. Such a question needs "not_a_bug": it says the code has fixed the bug and what the code does now, without giving the answer away. Leave "old_bug" out on every other question.
    - Wrong options are clearly wrong once you know the idea. How plausible they look follows the level: obviously wrong at the lowest levels. No trick wording, no "all of the above"."""
 
 
@@ -734,18 +786,26 @@ def run_quiz(quiz_id: str) -> None:
             sys.exit(f"worker: no open quiz {quiz_id}; open: {sorted(state['pending'])}")
         p = dict(state["pending"][quiz_id])
     project = p["project"]
-    plan = make_plan(quiz_id, p, random.Random())
-    key = write_questions(quiz_id, p, plan)
-    if not still_open(quiz_id, previewed=[c["id"] for c in plan.previews], level=plan.level):
-        return
-    PAGES.mkdir(parents=True, exist_ok=True)
-    key_path(quiz_id).write_text(json.dumps({"questions": key, "intro": plan.intro()}, indent=1))
+    if key_path(quiz_id).exists():  # a kept quiz: open_quiz copied its questions
+        stored = json.loads(key_path(quiz_id).read_text())
+        key, intro = stored["questions"], stored["intro"]
+        log(f"{quiz_id}: questions of {p.get('kept_from')} reused")
+    else:
+        plan = make_plan(quiz_id, p, random.Random())
+        key, intro = write_questions(quiz_id, p, plan), plan.intro()
+        if not still_open(quiz_id, previewed=[c["id"] for c in plan.previews], level=plan.level):
+            return
+        p["level"] = plan.level
+        PAGES.mkdir(parents=True, exist_ok=True)
+        key_path(quiz_id).write_text(json.dumps({"questions": key, "intro": intro}, indent=1))
     fragment = PAGES / f"{quiz_id}.html"
-    fragment.write_text(quiz_page(quiz_id, {**p, "level": plan.level}, key, plan.intro())(start_dir=p.get("start_dir")))
+    fragment.write_text(quiz_page(quiz_id, p, key, intro)(start_dir=p.get("start_dir")))
     close_window()  # the results of an earlier quiz may still be open in the one quiz window
+    if not still_open(quiz_id, window_opened=time.time()):
+        return
     log(f"{quiz_id}: questions written; window open")
     sent = show_window(fragment, f"{QUIZ_MARKER} {quiz_id}", wait=True)
-    if not still_open(quiz_id):
+    if not still_open(quiz_id, window_closed=time.time()):
         return
     values = ((sent or {}).get("input") or {}).get("values") or {}
     if sent is None:
@@ -817,7 +877,7 @@ def hand_to_session(quiz_id: str, project: str, grader: dict) -> None:
     headless to grade, so its conversation holds the grades; if that fails too, a separate `claude -p` grades, loudly."""
     fd = int(os.environ[READY_FD_ENV])  # KeyError: a grader is set only by `run`, which passes the pipe
     try:
-        os.write(fd, b"answers in\n")
+        os.write(fd, ANSWERS_IN.encode())
     except BrokenPipeError:
         log(f"{quiz_id}: `run` is gone, so the quiz session closed before the user sent the quiz")
     finally:
@@ -964,8 +1024,11 @@ def run(quiz_id: str) -> None:
     worker_proc = spawn("worker", quiz_id, ready_fd=write_end)
     os.close(write_end)
     with os.fdopen(read_end) as ready:
-        answers_in = ready.read()  # blocks until the answers are in, or the worker ends
+        # 1 line, not the pipe's end: the bash wrapper's BASH_ENV output filters inherit the write end and hold it
+        # until the worker exits, which is after this session closes, so waiting for the end never returns.
+        answers_in = ready.readline()  # empty: the worker ended without answers
     if answers_in:
+        assert answers_in == ANSWERS_IN, f"run: unexpected line from the worker: {answers_in!r}"
         print(session_grading_task(quiz_id))
         return
     code = worker_proc.wait()
@@ -1263,7 +1326,7 @@ def term_errors(n: int, q: dict) -> list[str]:
 
 def wording_errors(qs: list[dict]) -> list[str]:
     """The second wording and the term meanings, so every question is clear to someone new."""
-    return [e for n, q in enumerate(qs, 1) for e in rephrase_errors(n, q) + term_errors(n, q) + not_a_bug_errors(n, q)]
+    return [e for n, q in enumerate(qs, 1) for e in rephrase_errors(n, q) + term_errors(n, q) + not_a_bug_errors(n, q) + old_bug_errors(n, q)]
 
 
 def not_a_bug_errors(n: int, q: dict) -> list[str]:
@@ -1280,6 +1343,17 @@ def not_a_bug_errors(n: int, q: dict) -> list[str]:
     if right.strip().rstrip(".").lower() in text.lower():
         errors.append(f"question {n} not_a_bug gives the answer away: it contains the right answer's words")
     return errors
+
+
+def old_bug_errors(n: int, q: dict) -> list[str]:
+    """A question about a fixed bug: the page marks it in bold, and its note must say what the code does now (the user, 17 Dec)."""
+    if "old_bug" not in q:
+        return []
+    if not isinstance(q["old_bug"], bool):
+        return [f'question {n} "old_bug" must be true, or left out']
+    if q["old_bug"] and "not_a_bug" not in q:
+        return [f'question {n} is about an old bug, so it needs "not_a_bug": that the code has fixed it, and what it does now']
+    return []
 
 
 def check_wording(qs: list[dict]) -> None:
@@ -1458,11 +1532,11 @@ def record_result(quiz_id: str, result: dict) -> tuple[float, str]:
 def defer_quiz(quiz_id: str) -> str:
     with locked_state() as state:
         p = take_pending(state, quiz_id)
-        apply_deferral(state)
+        kept = apply_deferral(state, quiz_id, p)
     append_quiz({**p, "quiz_id": quiz_id, "status": "deferred", "finished": time.time()})
-    log(f"{quiz_id}: deferred")
+    log(f"{quiz_id}: deferred" + ("; kept to come back" if kept else "; no questions to keep"))
     render()
-    return f"deferred {quiz_id}; it comes back after {LATER}"
+    return f"deferred {quiz_id}; " + (f"it comes back after {LATER}" if kept else f"a new quiz comes after {LATER}")
 
 
 def opt_out_quiz(quiz_id: str) -> str:
@@ -1520,6 +1594,8 @@ def pause(hours: float) -> None:
         state["paused_until"] = until
         closed = list(state["pending"].items())
         state["pending"].clear()
+        for quiz_id, p in closed:
+            keep(state, quiz_id, p)  # written questions come back after the pause
     for quiz_id, p in closed:
         append_quiz({**p, "quiz_id": quiz_id, "status": "paused", "finished": time.time()})
     log(f"paused for {hours:g} h, until {clock(until)}; closed {[q for q, _ in closed]}")

@@ -94,12 +94,28 @@ fake_claude = subprocess.Popen([sys.executable, "-c", "import sys; print('up', f
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 assert fake_claude.stdout.readline() == b"up\n"  # its command line is readable once it runs
 os.environ.update({aq.GRADER_PID_ENV: str(fake_claude.pid), aq.GRADER_SESSION_ENV: "sess-1"})
+# like the real worker: a process it started (the wrapper's output filter) keeps the pipe open, and the worker
+# itself waits on after it wrote, so run must return on the line, not on the pipe's end
+WORKER = """import os, subprocess, sys, time
+fd = int(sys.argv[1])
+subprocess.Popen(["sleep", "60"], pass_fds=(fd,))
+os.write(fd, sys.argv[2].encode()); os.close(fd)
+time.sleep(60)"""
+workers = []
 def fake_worker(cmd, q, ready_fd):
-    return subprocess.Popen([sys.executable, "-c", "import os, sys; os.write(int(sys.argv[1]), b'in')", str(ready_fd)], pass_fds=(ready_fd,))
+    workers.append(subprocess.Popen([sys.executable, "-c", WORKER, str(ready_fd), aq.ANSWERS_IN], pass_fds=(ready_fd,),
+                                    start_new_session=True))
+    return workers[-1]
 aq.spawn = fake_worker
+import signal
+def hung(*_): raise AssertionError("run waits for the end of the pipe, not for the line")
+signal.signal(signal.SIGALRM, hung)
+signal.alarm(10)
 out = io.StringIO()
 with contextlib.redirect_stdout(out):
     aq.run(qid3)
+signal.alarm(0)
+os.killpg(workers[0].pid, signal.SIGTERM); workers[0].wait()
 task = out.getvalue()
 assert f"{aq.CLI} grade {qid3} '<json>'" in task and "Developer wrote: the user\u0027s id" in task and "\\u0027" in task, task
 with aq.locked_state() as st:

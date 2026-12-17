@@ -2,14 +2,14 @@
 
 Short quizzes on the architecture of the code you work on with Claude Code.
 
-After every 20 minutes of active work, your next prompt opens a quiz on the repo of that session.
+After every 30 minutes of active work, your next prompt opens a quiz on the repo of that session.
 Claude goes on with your request meanwhile. Each quiz has:
 
 - a short overview of the project, and 2 concepts to read; later quizzes test them;
 - 4 questions: most test essential concepts of the project, 1 asks what the session's work shows about the code;
 - grading by the quiz's own Claude session, so you can chat with the grader, with the correct answers and what you missed.
 
-Missed questions come back until you get them right. The level moves 1 step after every quiz, toward 80% correct.
+Missed questions come back until you get them right. The level moves 1 step after every quiz, toward 70% correct: harder when your last 2 quizzes average above 75%, easier below 65%.
 You can open each quiz in its own Claude session, to chat about the result.
 
 ## Requirements
@@ -54,7 +54,7 @@ All data stays in `~/.local/share/arch-quiz`. Set `ARCH_QUIZ_DIR` to use another
 ## Tests
 
 ```
-python tests/test_next.py && python tests/test_flow.py && python tests/test_session.py
+python tests/test_next.py && python tests/test_flow.py && python tests/test_session.py && python tests/test_keep.py && python tests/test_progress.py
 ```
 
 The tests use a temporary data folder and never call Claude.

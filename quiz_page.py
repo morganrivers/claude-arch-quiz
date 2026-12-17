@@ -11,6 +11,7 @@ import re
 
 LETTERS = "ABCD"
 CODE = re.compile(r"`([^`]+)`")
+OLD_BUG = "This is about an old bug."  # shown in bold before a question about a bug the code has fixed
 TAG = re.compile(r"(<[^>]+>)")
 
 STYLE = """<style>
@@ -22,6 +23,7 @@ STYLE = """<style>
 .aq-a { display: none; }
 .aq-done .aq-a { display: block; }
 .aq-done .aq-show, .aq-send { display: none; }
+.aq-done .aq-later { display: none; }  /* Later keeps the quiz to ask again: not once its answers were shown */
 .aq-done .aq-send { display: block; }
 .aq[data-done] .aq-send { display: none; }
 .aq-show, .aq-send { width: 100%; font-size: 1.3em; padding: 10px; font-weight: bold; margin-top: 1em; }
@@ -30,13 +32,13 @@ STYLE = """<style>
 .aq-rubric { font-size: 0.85em; }
 .aq-focus { font-size: 0.85em; }
 .aq-again { margin-top: -0.4em; }
-/* Term meanings show on mouse over, or on keyboard focus. */
-.aq-term { border-bottom: 1px dotted currentColor; cursor: help; position: relative; }
-.aq-term:hover::after, .aq-term:focus::after { content: attr(data-tip); position: absolute; left: 0; top: 1.5em; z-index: 10;
-  width: max-content; max-width: 24em; padding: 6px 9px; border-radius: 4px; background: #262626; color: #f0f0f0;
+/* Term meanings show on mouse over, or on keyboard focus, in 1 box the script keeps inside the window. */
+.aq-term { border-bottom: 1px dotted currentColor; cursor: help; }
+.aq-tip { position: fixed; z-index: 10; display: none; pointer-events: none; max-width: min(24em, calc(100vw - 16px));
+  padding: 6px 9px; border-radius: 4px; background: #262626; color: #f0f0f0;
   font-size: 0.9rem; font-weight: normal; line-height: 1.35; white-space: normal; box-shadow: 0 2px 8px rgba(0,0,0,0.4); }
+.aq-tip.aq-wide { max-width: min(32em, calc(100vw - 16px)); }
 .aq-bug { font-size: 0.85em; }
-.aq-bug .aq-term:hover::after, .aq-bug .aq-term:focus::after { max-width: 32em; }
 .aq-previews { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
 </style>"""
 
@@ -60,6 +62,28 @@ SCRIPT = """<script>
     root.classList.add("aq-done");
     localStorage.setItem(stored, "1");
   };
+  // A tooltip under the term, moved left or above when the window edge would cut it.
+  const tip = Object.assign(document.createElement("div"), { className: "aq-tip" });
+  tip.setAttribute("role", "tooltip");
+  document.body.append(tip);
+  const MARGIN = 8;
+  const showTip = (term) => {
+    tip.textContent = term.dataset.tip;
+    tip.classList.toggle("aq-wide", !!term.closest(".aq-bug"));
+    Object.assign(tip.style, { left: "0px", top: "0px", display: "block" });  // measured at full width
+    const r = term.getBoundingClientRect();
+    const below = r.bottom + 4 + tip.offsetHeight + MARGIN <= innerHeight;
+    tip.style.left = `${Math.max(MARGIN, Math.min(r.left, innerWidth - tip.offsetWidth - MARGIN))}px`;
+    tip.style.top = `${below ? r.bottom + 4 : Math.max(MARGIN, r.top - 4 - tip.offsetHeight)}px`;
+  };
+  const hideTip = () => (tip.style.display = "none");
+  root.querySelectorAll(".aq-term").forEach((term) => {
+    term.addEventListener("mouseenter", () => showTip(term));
+    term.addEventListener("focus", () => showTip(term));
+    term.addEventListener("mouseleave", hideTip);
+    term.addEventListener("blur", hideTip);
+  });
+  addEventListener("scroll", hideTip, true);  // a fixed box would stay put while its term scrolls away
   const skips = new Set(["later", "never here"]);  // sends that leave the quiz unanswered
   document.addEventListener("hc-send", (e) => !skips.has(e.detail.text) && reveal());
   root.querySelector(".aq-show")?.addEventListener("click", reveal);
@@ -87,13 +111,14 @@ def rich(text: str, terms: list[dict] | None = None) -> str:
 
 
 def asked(n: int, q: dict) -> str:
-    """The question, its second wording (older keys have none) and, if it looks like a bug, why it is not one."""
+    """The question, marked if it is about an old bug, its second wording (older keys have none) and, if it looks like a bug, why it is not one."""
     terms = q.get("terms")
     again = (f'<p class="hc-muted aq-again">In other words: {rich(q["rephrase"], terms)}</p>\n'
              if q.get("rephrase") else "")
     bug = (f'<p class="hc-muted aq-bug">{tooltip("Why is this not a bug?", q["not_a_bug"])}</p>\n'
            if q.get("not_a_bug") else "")
-    return f'<p><b>{n}.</b> {rich(q["question"], terms)}</p>\n{again}{bug}'
+    old = f'<b class="aq-old">{OLD_BUG}</b> ' if q.get("old_bug") else ""
+    return f'<p><b>{n}.</b> {old}{rich(q["question"], terms)}</p>\n{again}{bug}'
 
 
 def checked(on: bool) -> str:
@@ -208,4 +233,4 @@ def build(quiz_id: str, project: str, questions: list[dict], rubric: dict, every
 
 if __name__ == "__main__":  # quick look: python quiz_page.py < spec.json > page.html
     import sys
-    print(build("test", "project", json.load(sys.stdin)["questions"], {1: "Easy"}, "after every 20 minutes of active work", "10 minutes of active work"))
+    print(build("test", "project", json.load(sys.stdin)["questions"], {1: "Easy"}, "after every 30 minutes of active work", "30 minutes of active work"))

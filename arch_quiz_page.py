@@ -1,10 +1,11 @@
-"""Progress page for archquiz: score over time, difficulty ratings, per project table and recent quizzes.
+"""Progress page for archquiz: score, difficulty, time per quiz and per day, quiz count, per project table, recent quizzes.
 
 Self contained HTML (plotly inlined) so the startup tab works offline; dark only, like the other startup tabs.
 """
 import html
 import statistics
-from datetime import datetime
+from collections import defaultdict
+from datetime import date, datetime, time
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -21,9 +22,82 @@ def project_name(path: str) -> str:
     return path.rstrip("/").rsplit("/", 1)[-1]
 
 
+def answer_minutes(q: dict) -> float | None:
+    """Minutes from the quiz window opening to the user sending it; None for quizzes from before the window times."""
+    if "window_opened" not in q:
+        return None
+    minutes = (q["window_closed"] - q["window_opened"]) / 60
+    assert minutes >= 0, f"{q['quiz_id']}: its window closed before it opened"
+    return minutes
+
+
+def timed(done: list[dict]) -> list[dict]:
+    return [q for q in done if answer_minutes(q) is not None]
+
+
+def minutes_per_day(done: list[dict]) -> dict[date, list[float]]:
+    """Answer minutes of each sent quiz, by the day its window opened."""
+    days = defaultdict(list)
+    for q in timed(done):
+        days[when(q["window_opened"]).date()].append(answer_minutes(q))
+    return dict(sorted(days.items()))
+
+
+def quizzes_per_day(done: list[dict]) -> dict[date, int]:
+    """Sent quizzes by the day they were graded; quizzes without window times count too."""
+    days = defaultdict(int)
+    for q in done:
+        days[when(q["finished"]).date()] += 1
+    return dict(sorted(days.items()))
+
+
+def time_summary(done: list[dict]) -> str:
+    per_quiz = [answer_minutes(q) for q in timed(done)]
+    if not per_quiz:
+        return "No quiz has times yet."
+    days = minutes_per_day(done)
+    untimed = len(done) - len(per_quiz)
+    return (f"Time on quizzes: {statistics.fmean(per_quiz):.0f} min per quiz on average ({len(per_quiz)} quizzes), "
+            f"{statistics.fmean(sum(m) for m in days.values()):.0f} min per quiz day on average ({len(days)} days), "
+            f"{statistics.fmean(quizzes_per_day(done).values()):.1f} quizzes per quiz day on average."
+            + (f" {untimed} earlier quizzes have no times." if untimed else ""))
+
+
+def add_daily_bars(fig: go.Figure, days: dict[date, float], row: int, name: str, unit: str) -> None:
+    """1 bar per day, with the mean over the days shown."""
+    fig.add_bar(x=[datetime.combine(d, time(12)) for d in days], y=list(days.values()), width=0.6 * 86_400_000,
+                marker_color=SERIES_1, name=name, hovertext=[f"{d:%a %d %b}: {v:.0f} {unit}" for d, v in days.items()],
+                hoverinfo="text", row=row, col=1)
+    if days:
+        mean = statistics.fmean(days.values())
+        fig.add_hline(y=mean, line=dict(width=1, dash="dot", color=TEXT_2), row=row, col=1,
+                      annotation_text=f"mean {mean:.1f} {unit}", annotation_font_color=TEXT_2)
+
+
+def add_time_rows(fig: go.Figure, done: list[dict], rolling: int) -> None:
+    """Rows 3 to 5: minutes per quiz, minutes per day, quizzes done per day."""
+    quizzes = timed(done)
+    graded = [q for q in quizzes if q.get("window_closed_at_grade")]  # older quizzes: see backfill in archquiz
+    exact = [q for q in quizzes if not q.get("window_closed_at_grade")]
+    for group, name, fill in ((exact, "Minutes to answer", SERIES_1), (graded, "Minutes, with grading (older quizzes)", SURFACE)):
+        fig.add_scatter(x=[when(q["window_opened"]) for q in group], y=[answer_minutes(q) for q in group], mode="markers",
+                        name=name, marker=dict(size=9, color=fill, line=dict(width=2, color=SERIES_1)),
+                        hovertext=[f"{project_name(q['project'])}<br>{answer_minutes(q):.0f} min" for q in group],
+                        hoverinfo="text+x", row=3, col=1)
+    minutes = [answer_minutes(q) for q in quizzes]
+    fig.add_scatter(x=[when(q["window_opened"]) for q in quizzes],
+                    y=[statistics.fmean(minutes[max(0, i - rolling + 1):i + 1]) for i in range(len(minutes))],
+                    mode="lines", name=f"Minutes, mean of last {rolling}", line=dict(width=2, color=SERIES_1, dash="dot"),
+                    hovertemplate="%{y:.0f} min<extra>mean</extra>", row=3, col=1)
+    add_daily_bars(fig, {d: sum(m) for d, m in minutes_per_day(done).items()}, 4, "Minutes per day", "min")
+    add_daily_bars(fig, quizzes_per_day(done), 5, "Quizzes per day", "quizzes")
+
+
 def figure(done: list[dict], skipped: list[dict], rolling: int, max_level: int) -> go.Figure:
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.62, 0.38],
-                        subplot_titles=("Score per quiz (%)", f"Difficulty: ratings 1 to 5, quiz level 1 to {max_level}"))
+    fig = make_subplots(rows=5, cols=1, shared_xaxes=True, vertical_spacing=0.05, row_heights=[0.3, 0.2, 0.18, 0.16, 0.16],
+                        subplot_titles=("Score per quiz (%)", f"Difficulty: ratings 1 to 5, quiz level 1 to {max_level}",
+                                        "Minutes per quiz: window open to quiz sent", "Minutes per day on sent quizzes",
+                                        "Quizzes done per day"))
     x = [when(q["finished"]) for q in done]
     scores = [q["score_pct"] for q in done]
     hover = [f"{project_name(q['project'])}<br>{s:.0f}%" for q, s in zip(done, scores)]
@@ -51,9 +125,13 @@ def figure(done: list[dict], skipped: list[dict], rolling: int, max_level: int) 
                     marker=dict(size=8, symbol="diamond"), row=2, col=1)
     fig.update_yaxes(range=[-5, 105], row=1, col=1)
     fig.update_yaxes(range=[0.5, max_level + 0.5], dtick=1, row=2, col=1)
-    fig.update_layout(template="plotly_dark", paper_bgcolor=SURFACE, plot_bgcolor=SURFACE, height=620,
+    add_time_rows(fig, done, rolling)
+    fig.update_yaxes(rangemode="tozero", row=3, col=1)
+    fig.update_yaxes(rangemode="tozero", row=4, col=1)
+    fig.update_yaxes(rangemode="tozero", dtick=1, row=5, col=1)
+    fig.update_layout(template="plotly_dark", paper_bgcolor=SURFACE, plot_bgcolor=SURFACE, height=1250,
                       font=dict(color=TEXT, size=14), hovermode="closest", margin=dict(l=50, r=20, t=40, b=40),
-                      legend=dict(orientation="h", y=-0.08))
+                      legend=dict(orientation="h", y=-0.04))
     fig.update_xaxes(gridcolor=GRID)
     fig.update_yaxes(gridcolor=GRID)
     return fig
@@ -104,7 +182,8 @@ def build_page(all_quizzes: list[dict], rolling: int, rubric: dict, free_max: in
     if done:
         last = statistics.fmean(q["score_pct"] for q in done[-rolling:])
         head = f"Architecture quiz: {last:.0f}% over the last {min(rolling, len(done))} quizzes"
-        body = (figure(done, skipped, rolling, max_level).to_html(full_html=False, include_plotlyjs=True)
+        body = (f"<p>{html.escape(time_summary(done))}</p>"
+                + figure(done, skipped, rolling, max_level).to_html(full_html=False, include_plotlyjs=True)
                 + "<h2>Per project</h2>" + project_table(done, skipped)
                 + "<h2>Recent quizzes</h2>" + recent(done, free_max))
     else:
